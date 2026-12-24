@@ -1,0 +1,114 @@
+/**
+ * A full teardown stops only the wezterm-mux-server this plugin started, and
+ * only once no panes are left in it (BOFF-33848).
+ */
+import { describe, expect, test } from "bun:test";
+
+import {
+  listMuxServerPids,
+  pickStartedMuxPid,
+  stopOwnedMuxServer,
+} from "../src/mux-owner.js";
+
+describe("listMuxServerPids", () => {
+  test("reads tasklist CSV on Windows", () => {
+    const seen: string[][] = [];
+    const pids = listMuxServerPids("win32", (cmd) => {
+      seen.push(cmd);
+      return [
+        '"wezterm-mux-server.exe","4120","Console","1","21,400 K"',
+        '"WEZTERM-MUX-SERVER.EXE","4188","Console","1","9,100 K"',
+        '"wezterm-gui.exe","5000","Console","1","50,000 K"',
+        "INFO: No tasks are running which match the specified criteria.",
+        "",
+      ].join("\r\n");
+    });
+    expect(pids).toEqual([4120, 4188]);
+    expect(seen[0]?.[0]).toBe("tasklist.exe");
+    expect(seen[0]).toContain("IMAGENAME eq wezterm-mux-server.exe");
+  });
+
+  test("uses pgrep with the 15-character name on Linux", () => {
+    const seen: string[][] = [];
+    const pids = listMuxServerPids("linux", (cmd) => {
+      seen.push(cmd);
+      return "311\n412\n";
+    });
+    expect(pids).toEqual([311, 412]);
+    expect(seen[0]?.[0]).toBe("pgrep");
+    expect(seen[0]?.at(-1)).toBe("wezterm-mux-ser");
+  });
+
+  test("uses the full name on macOS", () => {
+    let last: string[] = [];
+    listMuxServerPids("darwin", (cmd) => {
+      last = cmd;
+      return "";
+    });
+    expect(last.at(-1)).toBe("wezterm-mux-server");
+  });
+
+  test("is empty when the command fails", () => {
+    expect(listMuxServerPids("linux", () => null)).toEqual([]);
+    expect(listMuxServerPids("win32", () => null)).toEqual([]);
+  });
+});
+
+describe("pickStartedMuxPid", () => {
+  test("is the one server that did not run before", () => {
+    expect(pickStartedMuxPid([], [900])).toBe(900);
+    expect(pickStartedMuxPid([10], [10, 900])).toBe(900);
+  });
+
+  test("is null when it is not certain", () => {
+    expect(pickStartedMuxPid([10], [10])).toBeNull();
+    expect(pickStartedMuxPid([], [900, 901])).toBeNull();
+    expect(pickStartedMuxPid([], [])).toBeNull();
+  });
+});
+
+describe("stopOwnedMuxServer", () => {
+  const record = { pid: 900, startedAt: "2026-12-24T20:00:00.000Z" };
+
+  test("stops the server this plugin started once no panes are left", () => {
+    const killed: number[] = [];
+    expect(
+      stopOwnedMuxServer({
+        record,
+        livePids: [10, 900],
+        panesLeft: 0,
+        kill: (pid) => {
+          killed.push(pid);
+          return true;
+        },
+      }),
+    ).toBe("wezterm-mux-server (PID 900)");
+    expect(killed).toEqual([900]);
+  });
+
+  test("leaves a server it did not start, one with the user's panes, and a reused PID", () => {
+    const kill = () => {
+      throw new Error("must not kill");
+    };
+    expect(
+      stopOwnedMuxServer({ record: null, livePids: [10], panesLeft: 0, kill }),
+    ).toBeNull();
+    expect(
+      stopOwnedMuxServer({ record, livePids: [900], panesLeft: 2, kill }),
+    ).toBeNull();
+    expect(
+      stopOwnedMuxServer({ record, livePids: [10], panesLeft: 0, kill }),
+    ).toBeNull();
+  });
+
+  test("reports nothing when the server would not stop", () => {
+    expect(
+      stopOwnedMuxServer({
+        record,
+        livePids: [900],
+        panesLeft: 0,
+        kill: () => false,
+      }),
+    ).toBeNull();
+  });
+});

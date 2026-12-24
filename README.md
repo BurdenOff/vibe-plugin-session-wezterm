@@ -23,6 +23,7 @@ npm install -g @vibecontrols/vibe-plugin-session-wezterm
 - **Web terminal on the real session** -- ttyd serves the browser terminal and runs a small attach bridge that shows the session's WezTerm pane and types into it, so every tab, every reconnect and the CLI (`vibe session exec`, `capture`) work on the same shell
 - **Headless Operation** -- Uses `wezterm-mux-server` for headless session management; shells keep running when the browser disconnects
 - **Keys like tmux** -- `vibe session keys` accepts tmux key names (`Enter`, `C-c`, `Up`, `F5`, `M-x`); other text is typed as is
+- **Clean teardown** -- `vibe uninstall` and `vibe nuke` close the panes of every VibeControls session and stop the `wezterm-mux-server` this plugin started; a server you started yourself, or one still holding your own panes, keeps running
 - **Session Lifecycle** -- Full lifecycle management with health checks
 - **Command Execution** -- Run commands in existing WezTerm sessions (on Windows they end with the carriage return cmd.exe and PowerShell need)
 - **Terminal Capture** -- Capture terminal output from running sessions

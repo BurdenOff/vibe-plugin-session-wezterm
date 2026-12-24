@@ -45,6 +45,12 @@ import {
   sanitizeSessionEnvironment,
   writeSelfUnlinkingEnvFile,
 } from "./env-security.js";
+import {
+  listMuxServerPids,
+  pickStartedMuxPid,
+  stopOwnedMuxServer,
+  type MuxOwnerRecord,
+} from "./mux-owner.js";
 import { commandInput, encodeKeys } from "./keys.js";
 import {
   TTYD_WINDOWS_VERSION,
@@ -213,6 +219,7 @@ const PROVIDER_NAME = "session-wezterm";
 const STORAGE_NAMESPACE = "session-wezterm";
 const STORAGE_KEY_SESSIONS = "sessions";
 const STORAGE_KEY_TERMINALS = "terminals";
+const STORAGE_KEY_MUX = "mux";
 const TTYD_HOST = "127.0.0.1";
 const TTYD_BASE_PORT = 7881;
 const TTYD_PORT_RANGE = 200;
@@ -722,6 +729,43 @@ function weztermListPanes(): WeztermPaneInfo[] {
   }
 }
 
+/** Run a short command; its stdout, or null when it failed (BOFF-33848). */
+function runQuiet(cmd: string[]): string | null {
+  try {
+    const result = Bun.spawnSync(cmd, {
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 5_000,
+    });
+    return result.exitCode === 0 ? result.stdout.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** wezterm-mux-server PIDs of this user running now. */
+function muxServerPids(): number[] {
+  return listMuxServerPids(process.platform, runQuiet);
+}
+
+/** End process `pid` (and, on Windows, its children); whether it is gone. */
+function endProcess(pid: number): boolean {
+  if (isWindows()) {
+    runQuiet(["taskkill.exe", "/PID", String(pid), "/T", "/F"]);
+  } else {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      /* already gone */
+    }
+  }
+  for (let i = 0; i < 20; i++) {
+    if (!muxServerPids().includes(pid)) return true;
+    Bun.sleepSync(100);
+  }
+  return !muxServerPids().includes(pid);
+}
+
 /**
  * Get the current ISO timestamp.
  */
@@ -748,6 +792,8 @@ export class WeztermSessionProvider implements SessionProvider {
   /** TypedStore handles — assigned in init() once host storage is available. */
   private sessionsStore: TypedStore<SessionInfo[]> | null = null;
   private terminalsStore: TypedStore<PersistedTerminalEntry[]> | null = null;
+  /** The wezterm-mux-server this plugin started, if any (BOFF-33848). */
+  private muxStore: TypedStore<MuxOwnerRecord> | null = null;
 
   /** In-memory map of ttyd PIDs keyed by session ID. */
   private ttydPids: Map<string, number> = new Map();
@@ -783,6 +829,13 @@ export class WeztermSessionProvider implements SessionProvider {
         services.storage,
         STORAGE_NAMESPACE,
         STORAGE_KEY_TERMINALS,
+        services.logger,
+        PLUGIN_NAME,
+      );
+      this.muxStore = new TypedStore<MuxOwnerRecord>(
+        services.storage,
+        STORAGE_NAMESPACE,
+        STORAGE_KEY_MUX,
         services.logger,
         PLUGIN_NAME,
       );
@@ -902,10 +955,28 @@ export class WeztermSessionProvider implements SessionProvider {
       );
     }
 
-    // 3. Clear the plugin's persisted storage namespace.
+    // 3. Stop the wezterm-mux-server this plugin started, once no panes are
+    //    left in it. A server the user started, or one still serving their
+    //    own panes, is left alone (BOFF-33848).
+    try {
+      const stopped = stopOwnedMuxServer({
+        record: (await this.muxStore?.get()) ?? null,
+        livePids: muxServerPids(),
+        panesLeft: weztermListPanes().length,
+        kill: endProcess,
+      });
+      if (stopped) reaped.push(stopped);
+    } catch (err) {
+      this.log.warn("nuke: failed to stop wezterm-mux-server", {
+        error: String(err),
+      });
+    }
+
+    // 4. Clear the plugin's persisted storage namespace.
     try {
       await this.sessionsStore?.delete();
       await this.terminalsStore?.delete();
+      await this.muxStore?.delete();
       reaped.push("session-wezterm storage");
     } catch (err) {
       this.log.warn("nuke: failed to clear storage", { error: String(err) });
@@ -2332,6 +2403,8 @@ export class WeztermSessionProvider implements SessionProvider {
       if (!weztermToolResolvable("wezterm-mux-server")) {
         throw new Error("Executable not found in PATH: wezterm-mux-server");
       }
+      // Remember which server is ours, so teardown stops only that one.
+      const muxPidsBefore = muxServerPids();
 
       const muxServer = resolveWeztermTool("wezterm-mux-server");
       if (isWindows()) {
@@ -2369,6 +2442,7 @@ export class WeztermSessionProvider implements SessionProvider {
 
       if (ready) {
         this.log.info("wezterm-mux-server started successfully");
+        await this.recordStartedMux(muxPidsBefore);
       } else {
         throw new Error("wezterm-mux-server started but not responding to CLI");
       }
@@ -2377,6 +2451,19 @@ export class WeztermSessionProvider implements SessionProvider {
         error: String(err),
       });
       throw err;
+    }
+  }
+
+  /** Store the PID of the wezterm-mux-server this plugin just started. */
+  private async recordStartedMux(before: number[]): Promise<void> {
+    const pid = pickStartedMuxPid(before, muxServerPids());
+    if (pid === null || !this.muxStore) return;
+    try {
+      await this.muxStore.set({ pid, startedAt: nowISO() });
+    } catch (err) {
+      this.log.warn("Could not record the wezterm-mux-server PID", {
+        error: String(err),
+      });
     }
   }
 
