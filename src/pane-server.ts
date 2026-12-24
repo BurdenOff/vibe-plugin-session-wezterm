@@ -1,0 +1,466 @@
+/**
+ * Web terminal server for one WezTerm pane, used on Windows (BOFF-33846).
+ *
+ * On Windows ttyd is not dependable: the 1.7.4 to 1.7.7 builds crash on the
+ * first browser connection, and 1.7.3 drops or crashes on a second viewer
+ * while the first one is receiving output (measured on Windows Server 2025:
+ * a third of the extra connections failed). The pane mirror does not need a
+ * pseudo console at all, so on Windows this server takes ttyd's place: it
+ * speaks ttyd's HTTP and WebSocket protocol on 127.0.0.1 (so the agent's
+ * terminal proxy and the app need no change), serves its own xterm.js page,
+ * and keeps one renderer per viewer over a single poll of the pane.
+ *
+ * Started by the plugin as `bun dist/attach.js --serve --port <port> --pane
+ * <id> --wezterm <path>`; it exits when the session's pane ends.
+ */
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+import { readPane, sendToPane } from "./pane-cli.js";
+import type { PaneTarget } from "./pane-cli.js";
+import { PaneRenderer } from "./pane-view.js";
+import type { PaneSnapshot, ViewSize } from "./pane-view.js";
+
+const HISTORY_ON_CONNECT = 2000;
+const FAST_POLL_MS = 50;
+const IDLE_POLL_MS = 400;
+const IDLE_AFTER_QUIET_POLLS = 20;
+const MAX_CONSECUTIVE_FAILURES = 10;
+const WILDCARD_HOSTS = new Set(["", "0.0.0.0", "::", "[::]", "*"]);
+
+export interface PaneServerOptions extends PaneTarget {
+  host: string;
+  port: number;
+  /** `user:password`; when set every request needs HTTP basic auth. */
+  credential?: string;
+}
+
+/** ttyd's message types (first byte of every WebSocket frame). */
+const OUTPUT = "0";
+const SET_WINDOW_TITLE = "1";
+const INPUT = "0";
+const RESIZE = "1";
+
+interface Viewer {
+  renderer: PaneRenderer;
+  view: ViewSize | null;
+  /** True until the viewer got its first frame (with scrollback). */
+  fresh: boolean;
+}
+
+interface SocketData {
+  id: number;
+}
+
+/** Load the browser assets once: xterm.js and its fit and link add-ons. */
+function loadAssets(): { css: string; scripts: string[] } {
+  const require = createRequire(import.meta.url);
+  const read = (spec: string) => readFileSync(require.resolve(spec), "utf8");
+  return {
+    css: read("@xterm/xterm/css/xterm.css"),
+    scripts: [
+      read("@xterm/xterm/lib/xterm.js"),
+      read("@xterm/addon-fit/lib/addon-fit.js"),
+      read("@xterm/addon-web-links/lib/addon-web-links.js"),
+    ],
+  };
+}
+
+/** Make text safe inside an inline <script> or <style> element. */
+function inlineSafe(text: string): string {
+  return text.replace(/<\/(script|style)/gi, "<\\/$1");
+}
+
+/**
+ * The browser page. Self-contained (assets inline) because the agent serves
+ * it at `/terminal/<session>` without a trailing slash, where relative asset
+ * URLs would resolve outside the session. The socket URL is built the way
+ * ttyd's page builds it: the page URL plus `/ws`.
+ */
+export function renderTerminalPage(assets: {
+  css: string;
+  scripts: string[];
+}): string {
+  const client = `
+(function () {
+  var THEMES = {
+    dark: { background: "#1e1e1e", foreground: "#cccccc", cursor: "#cccccc", selectionBackground: "#264f78" },
+    light: { background: "#ffffff", foreground: "#1e1e1e", cursor: "#1e1e1e", selectionBackground: "#add6ff" }
+  };
+  var term = new Terminal({ fontSize: 14, scrollback: 10000, cursorBlink: true, allowProposedApi: false,
+    macOptionClickForcesSelection: true, rightClickSelectsWord: true, theme: THEMES.dark });
+  var fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.loadAddon(new WebLinksAddon.WebLinksAddon(function (event, uri) {
+    var w = window.open();
+    if (w) { w.opener = null; w.location.href = uri; }
+  }));
+  term.open(document.getElementById("terminal"));
+  var status = document.getElementById("status");
+  var socket = null;
+  var retry = 0;
+  var closedByPane = false;
+  var encoder = new TextEncoder();
+  var decoder = new TextDecoder();
+  function show(text) { status.textContent = text; status.hidden = !text; }
+  function send(type, payload) {
+    if (socket && socket.readyState === 1) socket.send(encoder.encode(type + payload));
+  }
+  function sendSize() { send("${RESIZE}", JSON.stringify({ columns: term.cols, rows: term.rows })); }
+  function refit() { try { fit.fit(); } catch (e) { /* hidden iframe */ } }
+  function connect() {
+    var base = location.href.replace(/#.*$/, "").replace(/\\?.*$/, "").replace(/\\/$/, "");
+    socket = new WebSocket(base.replace(/^http/, "ws") + "/ws", ["tty"]);
+    socket.binaryType = "arraybuffer";
+    socket.onopen = function () {
+      retry = 0;
+      show("");
+      refit();
+      socket.send(encoder.encode(JSON.stringify({ AuthToken: "", columns: term.cols, rows: term.rows })));
+      term.focus();
+    };
+    socket.onmessage = function (event) {
+      var data = new Uint8Array(event.data);
+      var type = String.fromCharCode(data[0]);
+      var body = decoder.decode(data.subarray(1));
+      if (type === "${OUTPUT}") term.write(body);
+      else if (type === "${SET_WINDOW_TITLE}") document.title = body;
+    };
+    socket.onclose = function (event) {
+      socket = null;
+      if (event.code === 1000 && event.reason === "pane-ended") {
+        closedByPane = true;
+        show("This session has ended.");
+        return;
+      }
+      retry += 1;
+      var wait = Math.min(10, retry);
+      show("Disconnected. Reconnecting in " + wait + " s (press Enter to retry now)...");
+      setTimeout(function () { if (!socket && !closedByPane) connect(); }, wait * 1000);
+    };
+  }
+  term.onData(function (data) {
+    if (!socket) { if (data === "\\r" && !closedByPane) connect(); return; }
+    send("${INPUT}", data);
+  });
+  term.onResize(sendSize);
+  // Ctrl+Shift+C copies, Ctrl+Shift+V pastes; Ctrl+C with a selection copies
+  // instead of interrupting.
+  term.attachCustomKeyEventHandler(function (event) {
+    if (event.type !== "keydown") return true;
+    var key = event.key.toLowerCase();
+    var copyCombo = (event.ctrlKey || event.metaKey) && (key === "c") && (event.shiftKey || term.hasSelection());
+    if (copyCombo && term.hasSelection()) {
+      if (navigator.clipboard) navigator.clipboard.writeText(term.getSelection()).catch(function () {});
+      term.clearSelection();
+      return false;
+    }
+    if (event.ctrlKey && event.shiftKey && key === "v" && navigator.clipboard) {
+      navigator.clipboard.readText().then(function (text) { if (text) term.paste(text); }).catch(function () {});
+      return false;
+    }
+    return true;
+  });
+  window.addEventListener("resize", refit);
+  if (window.ResizeObserver) new ResizeObserver(refit).observe(document.getElementById("terminal"));
+  // Font size and theme chosen in VibeControls (sent by the page that embeds this one).
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent) return;
+    var msg = event.data;
+    if (!msg || msg.type !== "vt-terminal-appearance") return;
+    if (typeof msg.fontSize === "number" && msg.fontSize >= 8 && msg.fontSize <= 40) term.options.fontSize = msg.fontSize;
+    if (msg.theme === "light" || msg.theme === "dark") {
+      term.options.theme = THEMES[msg.theme];
+      document.body.style.background = THEMES[msg.theme].background;
+    }
+    refit();
+  });
+  refit();
+  connect();
+})();`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VibeControls terminal</title>
+<style>${inlineSafe(assets.css)}</style>
+<style>
+  html, body { height: 100%; margin: 0; background: #1e1e1e; overflow: hidden; }
+  #terminal { position: absolute; inset: 0; padding: 4px; box-sizing: border-box; }
+  #status { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 10;
+    padding: 6px 12px; border-radius: 6px; background: rgba(0, 0, 0, 0.75); color: #eeeeee;
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+</style>
+</head>
+<body>
+<div id="terminal"></div>
+<div id="status" role="status" hidden></div>
+${assets.scripts.map((s) => `<script>${inlineSafe(s)}</script>`).join("\n")}
+<script>${inlineSafe(client)}</script>
+</body>
+</html>`;
+}
+
+/** True when the request carries the configured basic-auth credential. */
+export function isAuthorized(
+  header: string | null,
+  credential: string | undefined,
+): boolean {
+  if (!credential) return true;
+  if (!header?.startsWith("Basic ")) return false;
+  return header.slice(6).trim() === Buffer.from(credential).toString("base64");
+}
+
+/** Parse the first or a resize message's `{columns, rows}`. */
+export function parseSize(text: string): ViewSize | null {
+  try {
+    const raw = JSON.parse(text) as { columns?: unknown; rows?: unknown };
+    const cols = Number(raw.columns);
+    const rows = Number(raw.rows);
+    if (!Number.isFinite(cols) || !Number.isFinite(rows)) return null;
+    if (cols < 1 || rows < 1) return null;
+    return {
+      cols: Math.min(1000, Math.floor(cols)),
+      rows: Math.min(500, Math.floor(rows)),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface PaneServerHandle {
+  port: number;
+  /** Resolves with the exit code when the pane ends or the server stops. */
+  done: Promise<number>;
+  stop(): void;
+}
+
+/** Start the server. Throws when the host is a wildcard address. */
+export function startPaneServer(
+  opts: PaneServerOptions,
+  deps: { assets?: { css: string; scripts: string[] } } = {},
+): PaneServerHandle {
+  const host = opts.host.trim();
+  if (WILDCARD_HOSTS.has(host)) {
+    throw new Error(
+      `Refusing to bind the terminal server to wildcard host "${host}"`,
+    );
+  }
+  const page = renderTerminalPage(deps.assets ?? loadAssets());
+  const viewers = new Map<number, Viewer>();
+  const sockets = new Map<number, Bun.ServerWebSocket<SocketData>>();
+  let nextId = 1;
+  let stopped = false;
+  let finish: (code: number) => void = () => undefined;
+  const done = new Promise<number>((resolve) => {
+    finish = resolve;
+  });
+  let wake: (() => void) | null = null;
+  const wakeUp = () => {
+    const w = wake;
+    wake = null;
+    w?.();
+  };
+
+  // Typed input from every viewer, forwarded in arrival order.
+  let pending: Uint8Array[] = [];
+  let sending = false;
+  let sendFailures = 0;
+  const flushInput = async () => {
+    if (sending) return;
+    sending = true;
+    while (pending.length > 0) {
+      const chunks = pending;
+      pending = [];
+      const data = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+      let at = 0;
+      for (const c of chunks) {
+        data.set(c, at);
+        at += c.length;
+      }
+      sendFailures = (await sendToPane(opts, data)) ? 0 : sendFailures + 1;
+    }
+    sending = false;
+    wakeUp();
+  };
+
+  const unauthorized = () =>
+    new Response("Unauthorized", {
+      status: 401,
+      headers: { "WWW-Authenticate": 'Basic realm="VibeControls terminal"' },
+    });
+
+  const server = Bun.serve<SocketData>({
+    hostname: host,
+    port: opts.port,
+    fetch(req, srv) {
+      if (!isAuthorized(req.headers.get("authorization"), opts.credential)) {
+        return unauthorized();
+      }
+      const url = new URL(req.url);
+      if (url.pathname === "/ws") {
+        const protocols = (req.headers.get("sec-websocket-protocol") ?? "")
+          .split(",")
+          .map((p) => p.trim());
+        const ok = srv.upgrade(req, {
+          data: { id: nextId++ },
+          headers: protocols.includes("tty")
+            ? { "Sec-WebSocket-Protocol": "tty" }
+            : undefined,
+        });
+        return ok
+          ? undefined
+          : new Response("Expected a WebSocket upgrade", { status: 400 });
+      }
+      if (url.pathname === "/token") {
+        return Response.json({ token: "" });
+      }
+      if (url.pathname === "/" || url.pathname === "/index.html") {
+        return new Response(page, {
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    },
+    websocket: {
+      open(ws) {
+        sockets.set(ws.data.id, ws);
+        viewers.set(ws.data.id, {
+          renderer: new PaneRenderer(),
+          view: null,
+          fresh: true,
+        });
+        ws.sendBinary(
+          new TextEncoder().encode(`${SET_WINDOW_TITLE}VibeControls session`),
+        );
+      },
+      message(ws, message) {
+        const viewer = viewers.get(ws.data.id);
+        if (!viewer) return;
+        const text =
+          typeof message === "string"
+            ? message
+            : Buffer.from(message).toString("utf8");
+        if (viewer.view === null) {
+          // First message: ttyd's JSON hello with the viewer's size.
+          viewer.view = parseSize(text) ?? { cols: 80, rows: 24 };
+          wakeUp();
+          return;
+        }
+        const type = text.charAt(0);
+        if (type === INPUT) {
+          pending.push(new TextEncoder().encode(text.slice(1)));
+          void flushInput();
+        } else if (type === RESIZE) {
+          const size = parseSize(text.slice(1));
+          if (size) {
+            viewer.view = size;
+            wakeUp();
+          }
+        }
+      },
+      close(ws) {
+        sockets.delete(ws.data.id);
+        viewers.delete(ws.data.id);
+      },
+    },
+  });
+
+  const endAll = (code: number, notice: string, reason: string) => {
+    const bytes = new TextEncoder().encode(`${OUTPUT}${notice}`);
+    for (const ws of sockets.values()) {
+      ws.sendBinary(bytes);
+      ws.close(1000, reason);
+    }
+    stop();
+    finish(code);
+  };
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    server.stop(true);
+    wakeUp();
+  };
+
+  const loop = async () => {
+    let failures = 0;
+    let quiet = 0;
+    // One screen of history is what scroll detection compares against.
+    let screenRows = 50;
+    while (!stopped) {
+      const active = [...viewers.values()].filter((v) => v.view !== null);
+      if (active.length > 0) {
+        const wantsHistory = active.some((v) => v.fresh);
+        const snap: PaneSnapshot | null | "error" = await readPane(
+          opts,
+          wantsHistory ? HISTORY_ON_CONNECT : screenRows,
+        );
+        if (snap === null) {
+          endAll(
+            0,
+            "\x1b[0m\r\n[This VibeControls session has ended. Start a new session to keep working.]\r\n",
+            "pane-ended",
+          );
+          return;
+        }
+        if (snap === "error" || sendFailures >= MAX_CONSECUTIVE_FAILURES) {
+          failures++;
+          if (failures >= MAX_CONSECUTIVE_FAILURES) {
+            endAll(
+              1,
+              "\x1b[0m\r\n[Lost the connection to the WezTerm session (wezterm-mux-server is not answering). Restart the terminal from VibeControls; if it keeps happening, run `vibe restart` on this machine.]\r\n",
+              "mux-unreachable",
+            );
+            return;
+          }
+        } else {
+          failures = 0;
+          screenRows = snap.rows;
+          let wrote = false;
+          for (const [id, viewer] of viewers) {
+            if (!viewer.view) continue;
+            const frameSnap = viewer.fresh
+              ? snap
+              : { ...snap, history: snap.history.slice(-snap.rows) };
+            const out = viewer.renderer.render(frameSnap, viewer.view);
+            viewer.fresh = false;
+            if (out.length > 0) {
+              sockets
+                .get(id)
+                ?.sendBinary(new TextEncoder().encode(OUTPUT + out));
+              wrote = true;
+            }
+          }
+          quiet = wrote ? 0 : quiet + 1;
+        }
+      }
+      const delay =
+        active.length === 0 || quiet > IDLE_AFTER_QUIET_POLLS || failures > 0
+          ? IDLE_POLL_MS
+          : FAST_POLL_MS;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          wake = null;
+          resolve();
+        }, delay);
+        wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    finish(0);
+  };
+  void loop();
+
+  return {
+    port: server.port ?? opts.port,
+    done,
+    stop,
+  };
+}

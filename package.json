@@ -13,7 +13,7 @@
   },
   "license": "MIT",
   "scripts": {
-    "build": "bun build ./src/index.ts --outdir ./dist --target bun --minify-syntax --minify-whitespace --external elysia && tsc -p tsconfig.build.json",
+    "build": "bun build ./src/index.ts ./src/attach.ts --outdir ./dist --target bun --minify-syntax --minify-whitespace --external elysia && tsc -p tsconfig.build.json",
     "dev": "tsc -p tsconfig.build.json --watch",
     "lint": "eslint .",
     "format": "bun fmt",
@@ -29,11 +29,15 @@
   },
   "dependencies": {
     "@vibecontrols/plugin-sdk": "2026.601.1",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/addon-web-links": "0.12.0",
+    "@xterm/xterm": "6.0.0",
     "elysia": "^1.4.28"
   },
   "devDependencies": {
     "@burdenoff/toolchain": "2026.1107.14",
     "@types/bun": "^1.4.4",
+    "@xterm/headless": "6.0.0",
     "eslint": "^9.39.5",
     "knip": "^6.44.1",
     "rimraf": "^6.1.4",

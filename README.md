@@ -20,11 +20,12 @@ npm install -g @vibecontrols/vibe-plugin-session-wezterm
 
 - **WezTerm Sessions** -- Create, manage, and destroy WezTerm terminal sessions via workspaces
 - **Cross-Platform** -- Works on Windows, macOS, and Linux (unlike tmux which is Unix-only)
-- **ttyd Integration** -- Web terminal access via ttyd (auto-started per session)
-- **Headless Operation** -- Uses `wezterm-mux-server` for headless session management
+- **Web terminal on the real session** -- ttyd serves the browser terminal and runs a small attach bridge that shows the session's WezTerm pane and types into it, so every tab, every reconnect and the CLI (`vibe session exec`, `capture`) work on the same shell
+- **Headless Operation** -- Uses `wezterm-mux-server` for headless session management; shells keep running when the browser disconnects
+- **Keys like tmux** -- `vibe session keys` accepts tmux key names (`Enter`, `C-c`, `Up`, `F5`, `M-x`); other text is typed as is
 - **Clean teardown** -- `vibe uninstall` and `vibe nuke` close the panes of every VibeControls session and stop the `wezterm-mux-server` this plugin started; a server you started yourself, or one still holding your own panes, keeps running
 - **Session Lifecycle** -- Full lifecycle management with health checks
-- **Command Execution** -- Run commands in existing WezTerm sessions
+- **Command Execution** -- Run commands in existing WezTerm sessions (on Windows they end with the carriage return cmd.exe and PowerShell need)
 - **Terminal Capture** -- Capture terminal output from running sessions
 - **Port Management** -- Automatic free port allocation for ttyd instances
 
@@ -32,26 +33,36 @@ npm install -g @vibecontrols/vibe-plugin-session-wezterm
 
 This plugin registers a `session` provider with the following capabilities:
 
-| Method                 | Description                                              |
-| ---------------------- | -------------------------------------------------------- |
-| `create(config)`       | Create a new WezTerm session with optional ttyd terminal |
-| `get(id)`              | Get session info by ID                                   |
-| `list()`               | List all managed sessions                                |
-| `terminate(id)`        | Kill a WezTerm session and its ttyd process              |
-| `execute(id, command)` | Send a command to a WezTerm session                      |
-| `capture(id)`          | Capture current terminal output                          |
-| `startTerminal(id)`    | Start a ttyd web terminal for a session                  |
-| `stopTerminal(id)`     | Stop the ttyd process for a session                      |
-| `healthCheck()`        | Check WezTerm and ttyd health                            |
-| `getSystemSessions()`  | List all system WezTerm workspaces                       |
-| `getSystemTerminals()` | List all running ttyd processes                          |
+| Method                 | Description                                                           |
+| ---------------------- | --------------------------------------------------------------------- |
+| `create(config)`       | Create a new WezTerm session (pane sized from `size`, default 120x30) |
+| `get(id)`              | Get session info by ID                                                |
+| `list()`               | List all managed sessions                                             |
+| `terminate(id)`        | Kill a WezTerm session and its ttyd process                           |
+| `execute(id, command)` | Send a command to a WezTerm session                                   |
+| `sendKeys(id, keys)`   | Send tmux-style key names or literal text                             |
+| `capture(id)`          | Capture current terminal output                                       |
+| `startTerminal(id)`    | Start a ttyd web terminal attached to the session's pane              |
+| `stopTerminal(id)`     | Stop the ttyd process for a session                                   |
+| `healthCheck()`        | Check WezTerm and ttyd health                                         |
+| `getSystemSessions()`  | List all system WezTerm workspaces                                    |
+| `getSystemTerminals()` | List all running ttyd processes                                       |
 
 ## Requirements
 
 - VibeControls Agent >= 2.0.0
-- WezTerm installed on the host system (with `wezterm` CLI in PATH)
-- ttyd installed on the host system (optional, for web terminals)
 - Bun runtime >= 1.3.0
+- WezTerm and ttyd. The plugin installs both for the current user when they are missing:
+  - **Windows**: WezTerm's portable release (no administrator rights needed) and ttyd 1.7.3 go into `%USERPROFILE%\.boff\vibecontrols\tools`. ttyd is pinned to 1.7.3 on Windows because the 1.7.4 to 1.7.7 Windows builds crash as soon as a browser connects. If the download is blocked, install WezTerm from <https://wezterm.org/install/windows.html> and run `vibe restart`.
+  - **macOS**: `brew install --cask wezterm`; ttyd with `brew install ttyd`.
+  - **Linux**: WezTerm from your distribution or <https://wezterm.org/install/linux.html>; ttyd is downloaded automatically.
+
+## Configuration
+
+| Variable                    | Effect                                                                                                                   |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `VIBE_WEZTERM_WEB_TERMINAL` | `pane` (default) shows the session's pane; `shell` opens a separate shell per browser connection (the earlier behaviour) |
+| `VIBE_TTYD_CREDENTIAL`      | `user:password` basic auth for ttyd (it always binds to 127.0.0.1)                                                       |
 
 <!-- VIBECONTROLS_OSS_FOOTER_START -->
 

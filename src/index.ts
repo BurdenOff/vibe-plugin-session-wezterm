@@ -14,7 +14,7 @@
 import { spawn as spawnChild } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join as joinPath } from "node:path";
+import { basename, dirname, join as joinPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Elysia } from "elysia";
 import type {
@@ -51,6 +51,14 @@ import {
   stopOwnedMuxServer,
   type MuxOwnerRecord,
 } from "./mux-owner.js";
+import { commandInput, encodeKeys } from "./keys.js";
+import {
+  TTYD_WINDOWS_VERSION,
+  installTtydWindows,
+  installWeztermPortable,
+  resolveTtydWindows,
+  weztermPortableDir,
+} from "./windows-tools.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -300,7 +308,7 @@ const TTYD_DOWNLOADS: Partial<Record<ToolPlatform, BinaryDownload>> = {
 function ttydManualInstallCommand(): string {
   if (process.platform === "darwin") return "brew install ttyd";
   if (process.platform === "win32") {
-    return "download ttyd.win32.exe from https://github.com/tsl0922/ttyd/releases and place it on PATH";
+    return `download ttyd.win32.exe ${TTYD_WINDOWS_VERSION} from https://github.com/tsl0922/ttyd/releases/tag/${TTYD_WINDOWS_VERSION}, save it as ttyd.exe in a folder on PATH, then restart the terminal (newer Windows builds of ttyd crash when the browser connects)`;
   }
   return "install ttyd from your distro package manager or see https://github.com/tsl0922/ttyd#installation";
 }
@@ -312,21 +320,25 @@ function ttydManualInstallCommand(): string {
  * the failure is recoverable and diagnostic.
  */
 async function ensureTtydBinary(log?: BoundLogger): Promise<string> {
-  const existing = resolveBinary("ttyd");
+  const existing = resolveTtyd();
   if (existing) return existing;
 
   log?.info("ttyd not found — attempting auto-install");
+  const installLog = {
+    info: (msg: string) => log?.info(msg),
+    warn: (msg: string) => log?.warn(msg),
+    error: (msg: string) => log?.error(msg),
+  };
   try {
-    const installed = await installBinary({
-      name: "ttyd",
-      downloads: TTYD_DOWNLOADS,
-      versionMatcher: "ttyd version",
-      log: {
-        info: (msg) => log?.info(msg),
-        warn: (msg) => log?.warn(msg),
-        error: (msg) => log?.error(msg),
-      },
-    });
+    const installed =
+      process.platform === "win32"
+        ? await installTtydWindows({ log: installLog })
+        : await installBinary({
+            name: "ttyd",
+            downloads: TTYD_DOWNLOADS,
+            versionMatcher: "ttyd version",
+            log: installLog,
+          });
     log?.info("ttyd auto-installed", { path: installed });
     return installed;
   } catch (err) {
@@ -336,6 +348,100 @@ async function ensureTtydBinary(log?: BoundLogger): Promise<string> {
       { cause: err },
     );
   }
+}
+
+/**
+ * The ttyd this plugin runs, without downloading: on Windows only the pinned
+ * build (see windows-tools.ts), elsewhere the shared cache or PATH.
+ */
+function resolveTtyd(): string | null {
+  return process.platform === "win32"
+    ? resolveTtydWindows()
+    : resolveBinary("ttyd");
+}
+
+/**
+ * How the web terminal shows a session: "pane" (default) mirrors the
+ * session's WezTerm pane; "shell" (VIBE_WEZTERM_WEB_TERMINAL=shell) opens a
+ * separate shell per connection, the behaviour before BOFF-33846.
+ */
+export function webTerminalMode(
+  env: Record<string, string | undefined> = process.env,
+): "pane" | "shell" {
+  return env.VIBE_WEZTERM_WEB_TERMINAL?.trim().toLowerCase() === "shell"
+    ? "shell"
+    : "pane";
+}
+
+/** The attach bridge shipped next to this module (dist/attach.js, or src/attach.ts in development). */
+function attachScriptPath(): string | null {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    for (const name of ["attach.js", "attach.ts"]) {
+      const candidate = joinPath(here, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  } catch {
+    /* no file URL (bundled into another program) */
+  }
+  return null;
+}
+
+/** The Bun runtime the agent runs on, used to start the attach bridge. */
+function bunExecutable(): string {
+  const exe = process.execPath;
+  if (/^bun(\.exe)?$/i.test(basename(exe))) return exe;
+  return Bun.which("bun", { PATH: process.env.PATH }) ?? exe;
+}
+
+/**
+ * Whether the bridge serves the browser itself instead of ttyd: on Windows
+ * by default (ttyd 1.7.4+ crashes on connect there, 1.7.3 drops extra
+ * viewers). VIBE_WEZTERM_TERMINAL_SERVER=ttyd or =builtin overrides it.
+ */
+export function usePaneServer(
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const choice = env.VIBE_WEZTERM_TERMINAL_SERVER?.trim().toLowerCase();
+  if (choice === "ttyd") return false;
+  if (choice === "builtin") return true;
+  return platform === "win32";
+}
+
+/** Wait until a terminal server on 127.0.0.1:`port` answers, up to `ms`. */
+async function waitForTerminalServer(
+  port: number,
+  ms = 5000,
+): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://${TTYD_HOST}:${port}/token`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      await res.body?.cancel();
+      if (res.status < 500) return true;
+    } catch {
+      /* not listening yet */
+    }
+    await sleep(100);
+  }
+  return false;
+}
+
+/** The command ttyd runs for one viewer of `paneId`, or null without a bridge. */
+export function paneAttachCommand(paneId: number): string[] | null {
+  const script = attachScriptPath();
+  if (!script) return null;
+  return [
+    bunExecutable(),
+    script,
+    "--pane",
+    String(paneId),
+    "--wezterm",
+    resolveWeztermTool("wezterm"),
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -421,6 +527,7 @@ function weztermInstallDirs(): string[] {
       process.env.LOCALAPPDATA || joinPath(home, "AppData", "Local");
     const progFiles = process.env.ProgramFiles || "C:\\Program Files";
     return [
+      weztermPortableDir(),
       joinPath(localApp, "Programs", "WezTerm"),
       joinPath(progFiles, "WezTerm"),
       joinPath(home, "scoop", "shims"),
@@ -564,6 +671,49 @@ function weztermCliExec(
  */
 function weztermCliExecSilent(args: string[]): boolean {
   return weztermExecSilent(["cli", ...args]);
+}
+
+/**
+ * Type `text` into a pane. The text goes through stdin, not argv: control
+ * bytes (Ctrl+C, Escape) and long commands survive intact on every platform,
+ * and nothing typed shows up in a process listing. Throws on failure.
+ */
+function weztermSendText(paneId: number, text: string): void {
+  const args = ["cli", "send-text", "--pane-id", String(paneId), "--no-paste"];
+  const result = Bun.spawnSync([resolveWeztermTool("wezterm"), ...args], {
+    stdin: new TextEncoder().encode(text),
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 10_000,
+  }) as BunSpawnSyncResult;
+  if (result.exitCode !== 0) {
+    throw new Error(formatWeztermFailure(args, result));
+  }
+}
+
+/** Default pane size when the caller gives none; matches a typical browser terminal. */
+const DEFAULT_PANE_SIZE = { cols: 120, rows: 30 };
+
+/**
+ * `--config` overrides that make `wezterm cli spawn` create the pane at the
+ * requested size (the mux has no command to resize a pane afterwards).
+ */
+export function paneSizeConfigArgs(size?: {
+  cols: number;
+  rows: number;
+}): string[] {
+  const clamp = (v: number | undefined, min: number, max: number, d: number) =>
+    typeof v === "number" && Number.isFinite(v)
+      ? Math.min(max, Math.max(min, Math.floor(v)))
+      : d;
+  const cols = clamp(size?.cols, 20, 500, DEFAULT_PANE_SIZE.cols);
+  const rows = clamp(size?.rows, 5, 200, DEFAULT_PANE_SIZE.rows);
+  return [
+    "--config",
+    `initial_cols=${cols}`,
+    "--config",
+    `initial_rows=${rows}`,
+  ];
 }
 
 /**
@@ -919,8 +1069,12 @@ export class WeztermSessionProvider implements SessionProvider {
     let paneId: number | null = null;
     let createError: string | undefined;
     try {
-      // wezterm cli spawn returns the pane_id of the created pane
-      const paneIdStr = weztermCliExec(args, sanitizedEnv);
+      // wezterm cli spawn returns the pane_id of the created pane. The size
+      // overrides give the pane the requested size (default 120x30).
+      const paneIdStr = weztermExec(
+        [...paneSizeConfigArgs(config.size), "cli", ...args],
+        sanitizedEnv,
+      );
       envBundle?.scheduleFallbackCleanup();
       paneId = parseInt(paneIdStr.trim(), 10);
       if (isNaN(paneId)) {
@@ -954,16 +1108,16 @@ export class WeztermSessionProvider implements SessionProvider {
       }
     }
 
-    // If an initial command is given, send it
+    // If an initial command is given, type it and press Enter.
     if (paneId !== null && config.command) {
-      weztermCliExecSilent([
-        "send-text",
-        "--pane-id",
-        String(paneId),
-        "--no-paste",
-        "--",
-        `${config.command}\n`,
-      ]);
+      try {
+        weztermSendText(paneId, commandInput(config.command));
+      } catch (err) {
+        this.log.warn("Could not type the initial command into the session", {
+          id,
+          error: String(err),
+        });
+      }
     }
 
     // Get the PID of the pane's process
@@ -1128,14 +1282,7 @@ export class WeztermSessionProvider implements SessionProvider {
 
     this.log.debug("Sending command", { sessionId, length: command.length });
     try {
-      weztermCliExec([
-        "send-text",
-        "--pane-id",
-        String(paneId),
-        "--no-paste",
-        "--",
-        `${command}\n`,
-      ]);
+      weztermSendText(paneId, commandInput(command));
     } catch (err) {
       this.log.error("Failed to send command", {
         sessionId,
@@ -1154,14 +1301,9 @@ export class WeztermSessionProvider implements SessionProvider {
 
     this.log.debug("Sending keys", { sessionId, length: keys.length });
     try {
-      weztermCliExec([
-        "send-text",
-        "--pane-id",
-        String(paneId),
-        "--no-paste",
-        "--",
-        keys,
-      ]);
+      // tmux key names (Enter, C-c, Up, F5, ...) become the bytes of those
+      // keys; any other text is typed as it is.
+      weztermSendText(paneId, encodeKeys(keys));
     } catch (err) {
       this.log.error("Failed to send keys", {
         sessionId,
@@ -1179,14 +1321,7 @@ export class WeztermSessionProvider implements SessionProvider {
 
     this.log.debug("Sending interrupt (Ctrl+C)", { sessionId });
     try {
-      weztermCliExec([
-        "send-text",
-        "--pane-id",
-        String(paneId),
-        "--no-paste",
-        "--",
-        "\x03",
-      ]);
+      weztermSendText(paneId, "\x03");
     } catch (err) {
       this.log.error("Failed to send interrupt", {
         sessionId,
@@ -1327,11 +1462,12 @@ export class WeztermSessionProvider implements SessionProvider {
     });
 
     // Spawn ttyd process.
-    // Unlike tmux (which has `tmux attach`), wezterm's headless mux server
-    // does not expose an "attach to pane" command suitable for wrapping with
-    // ttyd. Instead we start ttyd with a shell in the session's working
-    // directory. The wezterm workspace tracks the session lifecycle while
-    // ttyd provides the browser-accessible terminal.
+    // wezterm has no `tmux attach` equivalent, so ttyd runs the plugin's
+    // attach bridge (src/attach.ts), which draws the session's pane and types
+    // into it: every viewer and every reconnect sees the same shell, and the
+    // CLI's exec/capture work on what the browser shows. Sessions without a
+    // pane (spawn failed) and VIBE_WEZTERM_WEB_TERMINAL=shell keep the older
+    // behaviour of a separate shell per connection.
     const cwd = session.workingDirectory || homedir();
     // Default shell is platform-aware: Windows has no /bin/bash, so fall back
     // to the comspec (cmd.exe) there and to $SHELL/bash on POSIX systems.
@@ -1346,9 +1482,23 @@ export class WeztermSessionProvider implements SessionProvider {
     // ttyd shell correctly identifies as wezterm-managed.
     const ttydEnv: Record<string, string | undefined> = { ...process.env };
 
-    // Set wezterm identity when a mux pane exists. Windows fallback sessions
-    // are ttyd-backed and intentionally have no pane id.
-    if (paneId !== null) {
+    const attach =
+      paneId !== null && webTerminalMode() === "pane"
+        ? paneAttachCommand(paneId)
+        : null;
+    if (paneId !== null && webTerminalMode() === "pane" && !attach) {
+      this.log.warn(
+        "attach bridge not found next to the plugin; the web terminal opens a separate shell",
+        { sessionId },
+      );
+    }
+
+    // Set wezterm identity for a separate shell next to a mux pane. Not for
+    // the attach bridge: its own `wezterm cli` calls must reach the mux
+    // exactly like the plugin's do, and a placeholder socket path would make
+    // them start a second, empty mux server. Windows fallback sessions are
+    // ttyd-backed and intentionally have no pane id.
+    if (paneId !== null && !attach) {
       ttydEnv.WEZTERM_PANE = String(paneId);
       ttydEnv.WEZTERM_UNIX_SOCKET =
         process.env.WEZTERM_UNIX_SOCKET || "managed-by-vibecontrols";
@@ -1377,26 +1527,47 @@ export class WeztermSessionProvider implements SessionProvider {
       }
     }
 
-    const ttydCmd = await ensureTtydBinary(this.log);
+    // Windows: the attach bridge serves the browser itself (pane-server.ts),
+    // because ttyd's Windows builds crash or drop viewers. Elsewhere ttyd
+    // serves the browser and runs the bridge per connection.
+    const paneServer =
+      attach && usePaneServer()
+        ? [
+            ...attach,
+            "--serve",
+            "--host",
+            TTYD_HOST,
+            "--port",
+            String(assignedPort),
+          ]
+        : null;
+    const ttydCmd = paneServer
+      ? (attach?.[0] ?? "bun")
+      : await ensureTtydBinary(this.log);
     let child: ReturnType<typeof Bun.spawn>;
     try {
-      child = Bun.spawn(buildTtydArgs(ttydCmd, assignedPort, [shell]), {
-        stdout: "ignore",
-        // Pipe stderr so a ttyd that exits on launch (port already bound,
-        // missing mux target, bad binary) is DIAGNOSABLE instead of being
-        // stored with a soon-dead PID that only surfaces downstream as the
-        // opaque "Terminal not running for this session". Drained (capped)
-        // below so the pipe never blocks a long-lived ttyd.
-        stderr: "pipe",
-        stdin: "ignore",
-        cwd,
-        env: ttydEnv as Record<string, string>,
-      });
+      child = Bun.spawn(
+        paneServer ?? buildTtydArgs(ttydCmd, assignedPort, attach ?? [shell]),
+        {
+          stdout: "ignore",
+          // Pipe stderr so a ttyd that exits on launch (port already bound,
+          // missing mux target, bad binary) is DIAGNOSABLE instead of being
+          // stored with a soon-dead PID that only surfaces downstream as the
+          // opaque "Terminal not running for this session". Drained (capped)
+          // below so the pipe never blocks a long-lived ttyd.
+          stderr: "pipe",
+          stdin: "ignore",
+          cwd,
+          env: ttydEnv as Record<string, string>,
+        },
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (/ENOENT|no such file|not found|uv_spawn/i.test(message)) {
         throw new Error(
-          `ttyd binary could not be spawned at "${ttydCmd}". ${ttydManualInstallCommand()}. Cause: ${message}`,
+          paneServer
+            ? `The terminal server could not be started with "${ttydCmd}". Reinstall the agent (it needs Bun), then run \`vibe restart\`. Cause: ${message}`
+            : `ttyd binary could not be spawned at "${ttydCmd}". ${ttydManualInstallCommand()}. Cause: ${message}`,
           { cause: err },
         );
       }
@@ -1437,8 +1608,14 @@ export class WeztermSessionProvider implements SessionProvider {
         stderr: detail,
       });
       throw new Error(
-        `ttyd exited immediately (code ${child.exitCode ?? "unknown"}) on port ${assignedPort}: ${detail}`,
+        `${paneServer ? "The terminal server" : "ttyd"} exited immediately (code ${child.exitCode ?? "unknown"}) on port ${assignedPort}: ${detail}`,
       );
+    }
+    if (paneServer && !(await waitForTerminalServer(assignedPort))) {
+      this.log.warn("terminal server is slow to answer; continuing", {
+        sessionId,
+        port: assignedPort,
+      });
     }
 
     // Store references
@@ -1681,7 +1858,7 @@ export class WeztermSessionProvider implements SessionProvider {
         ok: false,
         sessions: 0,
         terminals: terminalCount,
-        message: "wezterm is not available",
+        message: `WezTerm is not available. ${weztermManualInstallHint()}`,
       };
     }
 
@@ -1697,14 +1874,16 @@ export class WeztermSessionProvider implements SessionProvider {
     // PATH snapshot that hides a freshly-installed ttyd from the daemon.
     let ttydOk = false;
     try {
-      ttydOk = resolveBinary("ttyd") !== null;
+      ttydOk = resolveTtyd() !== null;
     } catch {
       // ttyd not found
     }
 
     const messages: string[] = [weztermVersion];
-    if (!ttydOk) {
-      messages.push("ttyd not found — web terminals unavailable");
+    if (!ttydOk && !usePaneServer()) {
+      messages.push(
+        `ttyd not found, so web terminals are unavailable: ${ttydManualInstallCommand()}`,
+      );
     }
 
     return {
@@ -2154,7 +2333,7 @@ export class WeztermSessionProvider implements SessionProvider {
         pendingSudo: [],
         errors: [],
       };
-      installWezterm(result);
+      await installWezterm(result, this.log);
       if (result.pendingSudo.length > 0) {
         for (const ps of result.pendingSudo) {
           this.log.info(`wezterm needs a manual install step: ${ps.command}`);
@@ -2199,7 +2378,7 @@ export class WeztermSessionProvider implements SessionProvider {
         error: String(err),
       });
       throw new Error(
-        "wezterm is not available; install WezTerm and restart the agent",
+        `WezTerm is not installed and could not be installed automatically. ${weztermManualInstallHint()}`,
         { cause: err },
       );
     }
@@ -2532,10 +2711,51 @@ function weztermResolvable(): boolean {
   return resolveWeztermTool("wezterm") !== "wezterm" || !!whichLive("wezterm");
 }
 
-function installWezterm(result: PrereqInstallResult): void {
+/** What to do when WezTerm could not be installed automatically. */
+function weztermManualInstallHint(
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "win32") {
+    return "Install it from https://wezterm.org/install/windows.html (or run `winget install --id wez.wezterm --source winget` in an administrator terminal), then run `vibe restart`.";
+  }
+  if (platform === "darwin") {
+    return "Run `brew install --cask wezterm`, then run `vibe restart`.";
+  }
+  return "Install it from your distribution's packages or https://wezterm.org/install/linux.html, then run `vibe restart`.";
+}
+
+async function installWezterm(
+  result: PrereqInstallResult,
+  log?: BoundLogger,
+): Promise<void> {
   const platform = process.platform;
 
   if (platform === "win32") {
+    // 1. The portable zip into the per-user tools cache: no elevation, no
+    //    package manager, the same for every Windows user.
+    let portableError: string | null = null;
+    try {
+      const dir = await installWeztermPortable({
+        log: {
+          info: (msg) => log?.info(msg),
+          warn: (msg) => log?.warn(msg),
+          error: (msg) => log?.error(msg),
+        },
+      });
+      weztermToolPathCache.clear();
+      if (weztermResolvable()) {
+        result.installed.push("wezterm");
+        log?.info("WezTerm installed for this user", { dir });
+        return;
+      }
+    } catch (err) {
+      portableError = err instanceof Error ? err.message : String(err);
+      log?.warn("Portable WezTerm install failed; trying package managers", {
+        error: portableError,
+      });
+    }
+    // 2. Package managers. `--source winget` avoids the msstore source,
+    //    whose certificate check fails on some machines (0x8a15005e).
     for (const winget of [resolvePkgManager("winget"), "winget"].filter(
       (v): v is string => typeof v === "string" && v.length > 0,
     )) {
@@ -2545,6 +2765,8 @@ function installWezterm(result: PrereqInstallResult): void {
         "--id",
         "wez.wezterm",
         "-e",
+        "--source",
+        "winget",
         "--silent",
         "--disable-interactivity",
         "--accept-source-agreements",
@@ -2577,8 +2799,8 @@ function installWezterm(result: PrereqInstallResult): void {
     result.errors.push({
       name: "wezterm",
       message:
-        "Could not auto-install wezterm — no usable winget/scoop/choco found or the install failed. " +
-        "Install manually: https://wezfurlong.org/wezterm/install/windows.html",
+        `Could not install WezTerm automatically${portableError ? ` (portable download: ${portableError})` : ""}. ` +
+        weztermManualInstallHint("win32"),
     });
     return;
   }
@@ -2632,7 +2854,10 @@ function createPrereqsRoutes() {
       if (!weztermResolvable()) {
         missing.push({ name: "wezterm", kind: "binary", requiresSudo: false });
       }
-      if (!resolveBinary("ttyd")) {
+      // On Windows the plugin serves web terminals itself; ttyd is only
+      // needed there for sessions without a WezTerm pane, and is then
+      // downloaded on first use.
+      if (!usePaneServer() && !resolveTtyd()) {
         missing.push({ name: "ttyd", kind: "binary", requiresSudo: false });
       }
       return { satisfied: missing.length === 0, missing };
@@ -2645,15 +2870,15 @@ function createPrereqsRoutes() {
         errors: [],
       };
 
-      // wezterm: manual install (no reliable static binary to download).
+      // wezterm: the portable zip on Windows, a package manager elsewhere.
       if (!weztermResolvable()) {
-        installWezterm(result);
+        await installWezterm(result);
       }
 
       // ttyd: auto-download into the agent binary cache (no sudo — the cache
-      // lives under the user's home dir). resolveBinary checks the cache +
-      // PATH; only download when truly absent.
-      if (!resolveBinary("ttyd")) {
+      // lives under the user's home dir). Only download when truly absent,
+      // and not where the plugin serves terminals itself (Windows).
+      if (!usePaneServer() && !resolveTtyd()) {
         try {
           await ensureTtydBinary();
           result.installed.push("ttyd");
