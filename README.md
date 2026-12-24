@@ -22,6 +22,7 @@ npm install -g @vibecontrols/vibe-plugin-session-wezterm
 - **Cross-Platform** -- Works on Windows, macOS, and Linux (unlike tmux which is Unix-only)
 - **ttyd Integration** -- Web terminal access via ttyd (auto-started per session)
 - **Headless Operation** -- Uses `wezterm-mux-server` for headless session management
+- **Clean teardown** -- `vibe uninstall` and `vibe nuke` close the panes of every VibeControls session and stop the `wezterm-mux-server` this plugin started; a server you started yourself, or one still holding your own panes, keeps running
 - **Session Lifecycle** -- Full lifecycle management with health checks
 - **Command Execution** -- Run commands in existing WezTerm sessions
 - **Terminal Capture** -- Capture terminal output from running sessions

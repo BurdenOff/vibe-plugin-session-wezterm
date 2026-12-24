@@ -1,0 +1,101 @@
+/**
+ * Which wezterm-mux-server this plugin started, so that a full teardown
+ * (`vibe uninstall`, `vibe nuke`) stops that server and nothing else
+ * (BOFF-33848).
+ *
+ * wezterm-mux-server is a per-user OS process the user may also run for
+ * their own WezTerm. The plugin starts one only when none answers; it
+ * records the PID of the server it started, and on teardown stops it only
+ * when that PID is still a wezterm-mux-server and no panes are left in it.
+ */
+
+/** The record kept in the plugin's storage namespace. */
+export interface MuxOwnerRecord {
+  pid: number;
+  startedAt: string;
+}
+
+/** Runs a command and returns its stdout, or null when it failed. */
+export type RunCommand = (cmd: string[]) => string | null;
+
+const MUX_IMAGE = "wezterm-mux-server";
+
+/** Process IDs of the current user's running wezterm-mux-server processes. */
+export function listMuxServerPids(
+  platform: NodeJS.Platform,
+  run: RunCommand,
+): number[] {
+  if (platform === "win32") {
+    // tasklist lists only processes the caller may see; for a standard user
+    // that is their own session's processes.
+    const out = run([
+      "tasklist.exe",
+      "/FI",
+      `IMAGENAME eq ${MUX_IMAGE}.exe`,
+      "/FO",
+      "CSV",
+      "/NH",
+    ]);
+    if (!out) return [];
+    const pids: number[] = [];
+    for (const line of out.split(/\r?\n/)) {
+      // "wezterm-mux-server.exe","1234","Console","1","12,345 K"
+      const cols = line.match(/"([^"]*)"/g)?.map((c) => c.slice(1, -1));
+      if (!cols || cols.length < 2) continue;
+      if (cols[0]?.toLowerCase() !== `${MUX_IMAGE}.exe`) continue;
+      const pid = Number.parseInt(cols[1] ?? "", 10);
+      if (Number.isInteger(pid) && pid > 0) pids.push(pid);
+    }
+    return pids;
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const out = run([
+    "pgrep",
+    ...(uid !== null ? ["-u", String(uid)] : []),
+    "-x",
+    // pgrep matches the 15-character kernel comm name on Linux.
+    platform === "linux" ? MUX_IMAGE.slice(0, 15) : MUX_IMAGE,
+  ]);
+  if (!out) return [];
+  return out
+    .split(/\s+/)
+    .map((s) => Number.parseInt(s, 10))
+    .filter((pid) => Number.isInteger(pid) && pid > 0);
+}
+
+/**
+ * The PID of the server this plugin just started: the one wezterm-mux-server
+ * that runs now and did not run before. Null when that is not certain.
+ */
+export function pickStartedMuxPid(
+  before: readonly number[],
+  after: readonly number[],
+): number | null {
+  const fresh = after.filter((pid) => !before.includes(pid));
+  return fresh.length === 1 ? (fresh[0] ?? null) : null;
+}
+
+export interface StopOwnedMuxDeps {
+  record: MuxOwnerRecord | null;
+  /** Running wezterm-mux-server PIDs right now. */
+  livePids: readonly number[];
+  /** Panes still open in the mux after the plugin closed its own. */
+  panesLeft: number;
+  /** Ends the process; returns whether it is gone. */
+  kill: (pid: number) => boolean;
+}
+
+/**
+ * Stop the wezterm-mux-server this plugin started, if it still runs and
+ * serves no other panes. Returns what was stopped, for the teardown report,
+ * or null.
+ */
+export function stopOwnedMuxServer(deps: StopOwnedMuxDeps): string | null {
+  const { record } = deps;
+  if (!record) return null;
+  // The PID is gone or now belongs to another program: nothing of ours.
+  if (!deps.livePids.includes(record.pid)) return null;
+  // Panes the user opened in the same server are theirs: keep it.
+  if (deps.panesLeft > 0) return null;
+  return deps.kill(record.pid) ? `${MUX_IMAGE} (PID ${record.pid})` : null;
+}
