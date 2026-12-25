@@ -22,6 +22,9 @@ import { PaneRenderer } from "./pane-view.js";
 import type { PaneSnapshot, ViewSize } from "./pane-view.js";
 
 const HISTORY_ON_CONNECT = 2000;
+// Fetch enough history on live polls to catch bursts larger than one screen
+// (e.g. printing 120+ lines inside a single 50 ms poll) without gaps in scrollback.
+const LIVE_HISTORY_LINES = 500;
 const FAST_POLL_MS = 50;
 const IDLE_POLL_MS = 400;
 const IDLE_AFTER_QUIET_POLLS = 20;
@@ -144,8 +147,12 @@ export function renderTerminalPage(assets: {
     send("${INPUT}", data);
   });
   term.onResize(sendSize);
-  // Ctrl+Shift+C copies, Ctrl+Shift+V pastes; Ctrl+C with a selection copies
-  // instead of interrupting.
+  // Ctrl+Shift+C copies; Ctrl+C with a selection copies instead of
+  // interrupting. Ctrl+Shift+V calls preventDefault before reading the
+  // clipboard so the browser does not also fire a native paste event (which
+  // pasted twice). Ctrl+V returns false without preventDefault so xterm does
+  // not send a literal ^V and the browser's single native paste event handles
+  // it (even inside iframes without clipboard-read permission).
   term.attachCustomKeyEventHandler(function (event) {
     if (event.type !== "keydown") return true;
     var key = event.key.toLowerCase();
@@ -155,8 +162,11 @@ export function renderTerminalPage(assets: {
       term.clearSelection();
       return false;
     }
-    if (event.ctrlKey && event.shiftKey && key === "v" && navigator.clipboard) {
-      navigator.clipboard.readText().then(function (text) { if (text) term.paste(text); }).catch(function () {});
+    if (event.ctrlKey && !event.altKey && key === "v") {
+      if (event.shiftKey && navigator.clipboard && navigator.clipboard.readText) {
+        event.preventDefault();
+        navigator.clipboard.readText().then(function (text) { if (text) term.paste(text); }).catch(function () {});
+      }
       return false;
     }
     return true;
@@ -398,7 +408,9 @@ export function startPaneServer(
         const wantsHistory = active.some((v) => v.fresh);
         const snap: PaneSnapshot | null | "error" = await readPane(
           opts,
-          wantsHistory ? HISTORY_ON_CONNECT : screenRows,
+          wantsHistory
+            ? HISTORY_ON_CONNECT
+            : Math.max(screenRows, LIVE_HISTORY_LINES),
         );
         if (snap === null) {
           endAll(
@@ -424,10 +436,7 @@ export function startPaneServer(
           let wrote = false;
           for (const [id, viewer] of viewers) {
             if (!viewer.view) continue;
-            const frameSnap = viewer.fresh
-              ? snap
-              : { ...snap, history: snap.history.slice(-snap.rows) };
-            const out = viewer.renderer.render(frameSnap, viewer.view);
+            const out = viewer.renderer.render(snap, viewer.view);
             viewer.fresh = false;
             if (out.length > 0) {
               sockets

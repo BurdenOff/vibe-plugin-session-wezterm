@@ -45,6 +45,11 @@ describe("BOFF-33846: terminal page and helpers", () => {
     expect(html).toContain('"/ws", ["tty"]');
     expect(html).toContain("vt-terminal-appearance");
     expect(html).toContain("Ctrl+Shift+C copies");
+    // Ctrl+Shift+V must preventDefault so the browser does not paste twice;
+    // plain Ctrl+V returns false without preventDefault so ^V is suppressed
+    // and the single native paste event handles it.
+    expect(html).toContain("event.preventDefault();");
+    expect(html).toContain('key === "v"');
     // Inline assets cannot close their own element.
     expect(html).toContain("a{}<\\/style>");
     expect(html).toContain("var x = '<\\/script>';");
