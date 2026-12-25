@@ -99,3 +99,50 @@ export function stopOwnedMuxServer(deps: StopOwnedMuxDeps): string | null {
   if (deps.panesLeft > 0) return null;
   return deps.kill(record.pid) ? `${MUX_IMAGE} (PID ${record.pid})` : null;
 }
+
+/** The slice of the plugin's storage that holds the owner record. */
+export interface MuxOwnerStore {
+  get(): Promise<MuxOwnerRecord | null>;
+  delete(): Promise<boolean>;
+}
+
+export interface ReleaseOwnedMuxDeps {
+  store: MuxOwnerStore | null;
+  /** Running wezterm-mux-server PIDs right now. */
+  livePids: () => readonly number[];
+  /**
+   * Panes still open in the mux, or null when the mux could not be asked.
+   * Null keeps the server: a failed listing must never end the user's panes.
+   */
+  panesLeft: () => number | null;
+  kill: (pid: number) => boolean;
+}
+
+/**
+ * Agent shutdown (`vibe uninstall --keep-data`, `vibe stop`, `vibe kill`):
+ * stop the server this plugin started when no panes are left in it, and
+ * forget the record once that server is gone. The record is kept while the
+ * server still runs, so a later teardown can still stop it. Returns what was
+ * stopped, or null (BOFF-33848).
+ */
+export async function releaseOwnedMuxServer(
+  deps: ReleaseOwnedMuxDeps,
+): Promise<string | null> {
+  const record = (await deps.store?.get()) ?? null;
+  if (!record) return null;
+  const livePids = deps.livePids();
+  if (!livePids.includes(record.pid)) {
+    await deps.store?.delete();
+    return null;
+  }
+  const panesLeft = deps.panesLeft();
+  if (panesLeft === null) return null;
+  const stopped = stopOwnedMuxServer({
+    record,
+    livePids,
+    panesLeft,
+    kill: deps.kill,
+  });
+  if (stopped) await deps.store?.delete();
+  return stopped;
+}

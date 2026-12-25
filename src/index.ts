@@ -48,6 +48,7 @@ import {
 import {
   listMuxServerPids,
   pickStartedMuxPid,
+  releaseOwnedMuxServer,
   stopOwnedMuxServer,
   type MuxOwnerRecord,
 } from "./mux-owner.js";
@@ -719,6 +720,21 @@ export function paneSizeConfigArgs(size?: {
 /**
  * List all wezterm panes as JSON. Returns parsed array of pane info objects.
  */
+/**
+ * How many panes the mux serves, or null when `wezterm cli list` failed, so
+ * that callers can tell "no panes" from "could not ask" (BOFF-33848).
+ */
+function weztermPaneCount(): number | null {
+  try {
+    const raw = weztermCliExec(["list", "--format", "json"]).trim();
+    if (raw === "" || raw === "[]") return 0;
+    const panes = JSON.parse(raw) as unknown;
+    return Array.isArray(panes) ? panes.length : null;
+  } catch {
+    return null;
+  }
+}
+
 function weztermListPanes(): WeztermPaneInfo[] {
   try {
     const raw = weztermCliExec(["list", "--format", "json"]);
@@ -884,6 +900,23 @@ export class WeztermSessionProvider implements SessionProvider {
       await this.terminalsStore?.delete();
     } catch {
       /* ignore */
+    }
+    // The agent is going away (stop, kill, or uninstall that keeps the
+    // data): stop the wezterm-mux-server this plugin started once no panes
+    // are left in it, so it does not outlive the agent. A server the user
+    // started, or one still serving panes, is left alone (BOFF-33848).
+    try {
+      const stopped = await releaseOwnedMuxServer({
+        store: this.muxStore,
+        livePids: muxServerPids,
+        panesLeft: weztermPaneCount,
+        kill: endProcess,
+      });
+      if (stopped) this.log.info(`Stopped ${stopped}`);
+    } catch (err) {
+      this.log.warn("shutdown: failed to stop wezterm-mux-server", {
+        error: String(err),
+      });
     }
     this.log.info("WeztermSessionProvider shutdown complete");
   }

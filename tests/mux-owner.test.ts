@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test";
 import {
   listMuxServerPids,
   pickStartedMuxPid,
+  releaseOwnedMuxServer,
   stopOwnedMuxServer,
 } from "../src/mux-owner.js";
 
@@ -110,5 +111,96 @@ describe("stopOwnedMuxServer", () => {
         kill: () => false,
       }),
     ).toBeNull();
+  });
+});
+
+describe("releaseOwnedMuxServer", () => {
+  const record = { pid: 900, startedAt: "2026-12-24T20:00:00.000Z" };
+  const memoryStore = (initial: typeof record | null) => {
+    let value = initial;
+    return {
+      get: async () => value,
+      delete: async () => {
+        value = null;
+        return true;
+      },
+      peek: () => value,
+    };
+  };
+  const mustNotKill = () => {
+    throw new Error("must not kill");
+  };
+
+  test("stops an idle server this plugin started and forgets it", async () => {
+    const store = memoryStore(record);
+    const killed: number[] = [];
+    expect(
+      await releaseOwnedMuxServer({
+        store,
+        livePids: () => [10, 900],
+        panesLeft: () => 0,
+        kill: (pid) => {
+          killed.push(pid);
+          return true;
+        },
+      }),
+    ).toBe("wezterm-mux-server (PID 900)");
+    expect(killed).toEqual([900]);
+    expect(store.peek()).toBeNull();
+  });
+
+  test("keeps the server while panes are open or the mux cannot be asked", async () => {
+    const store = memoryStore(record);
+    expect(
+      await releaseOwnedMuxServer({
+        store,
+        livePids: () => [900],
+        panesLeft: () => 3,
+        kill: mustNotKill,
+      }),
+    ).toBeNull();
+    expect(
+      await releaseOwnedMuxServer({
+        store,
+        livePids: () => [900],
+        panesLeft: () => null,
+        kill: mustNotKill,
+      }),
+    ).toBeNull();
+    expect(store.peek()).toEqual(record);
+  });
+
+  test("forgets a record whose server is gone, and does nothing without one", async () => {
+    const store = memoryStore(record);
+    expect(
+      await releaseOwnedMuxServer({
+        store,
+        livePids: () => [10],
+        panesLeft: () => 0,
+        kill: mustNotKill,
+      }),
+    ).toBeNull();
+    expect(store.peek()).toBeNull();
+    expect(
+      await releaseOwnedMuxServer({
+        store: null,
+        livePids: () => [900],
+        panesLeft: () => 0,
+        kill: mustNotKill,
+      }),
+    ).toBeNull();
+  });
+
+  test("keeps the record when the server would not stop", async () => {
+    const store = memoryStore(record);
+    expect(
+      await releaseOwnedMuxServer({
+        store,
+        livePids: () => [900],
+        panesLeft: () => 0,
+        kill: () => false,
+      }),
+    ).toBeNull();
+    expect(store.peek()).toEqual(record);
   });
 });
