@@ -275,21 +275,47 @@ export class PaneRenderer {
     }
 
     let shown: string[];
+    let wroteAll = false;
     if (geometryChanged) {
       out += `${ESC}[0m${ESC}[H${ESC}[2J`;
       shown = Array<string>(visibleRows).fill("");
     } else {
       shown = this.shown ?? Array<string>(visibleRows).fill("");
       if (top === 0 && snap.rows <= viewRows) {
-        const window = [...snap.history.slice(-snap.rows), ...snap.screen];
-        const historyCount = window.length - snap.screen.length;
+        const window = [...snap.history, ...snap.screen];
+        const historyCount = snap.history.length;
+        const settled = Math.min(this.prevCursorY, this.prevRaw.length);
         const k = detectScroll(
           this.prevRaw,
           this.prevCursorY,
           window,
           historyCount,
         );
-        if (k > 0) {
+        if (k > settled) {
+          // A burst pushed all previously settled rows plus new lines that were
+          // never drawn yet. Write those missed lines and the new screen from
+          // row `settled + 1` down so xterm pushes every line into scrollback
+          // in exact order with no blank gap or lost output.
+          const missedStart = historyCount - k + settled;
+          let bstate = "";
+          for (let i = 0; i < missedStart; i++) {
+            bstate = sgrStateAfter(bstate, window[i] ?? "");
+          }
+          const emitRows: string[] = [];
+          for (let i = missedStart; i < historyCount; i++) {
+            const line = window[i] ?? "";
+            emitRows.push(
+              `${ESC}[0m${bstate}${truncateToWidth(line, viewCols)}${ESC}[0m${ESC}[K`,
+            );
+            bstate = sgrStateAfter(bstate, line);
+          }
+          for (let r = 0; r < visibleRows; r++) {
+            emitRows.push(drawn[top + r] ?? `${ESC}[0m${ESC}[K`);
+          }
+          out += `${ESC}[0m${ESC}[1;${snap.rows}r${cup(settled + 1, 1)}${ESC}[J${emitRows.join("\r\n")}${ESC}[r`;
+          shown = drawn.slice(top, top + visibleRows);
+          wroteAll = true;
+        } else if (k > 0) {
           out += `${ESC}[0m${ESC}[1;${snap.rows}r${cup(snap.rows, 1)}${"\n".repeat(k)}${ESC}[r`;
           shown = [...shown.slice(k), ...Array<string>(k).fill("")].slice(
             0,
@@ -302,12 +328,14 @@ export class PaneRenderer {
       }
     }
 
-    const blank = `${ESC}[0m${ESC}[K`;
-    for (let r = 0; r < visibleRows; r++) {
-      const want = drawn[top + r] ?? blank;
-      if (shown[r] !== want) {
-        out += cup(r + 1, 1) + want;
-        shown[r] = want;
+    if (!wroteAll) {
+      const blank = `${ESC}[0m${ESC}[K`;
+      for (let r = 0; r < visibleRows; r++) {
+        const want = drawn[top + r] ?? blank;
+        if (shown[r] !== want) {
+          out += cup(r + 1, 1) + want;
+          shown[r] = want;
+        }
       }
     }
 

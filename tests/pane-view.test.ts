@@ -298,4 +298,27 @@ describe("BOFF-33846: a viewer shows exactly the pane", () => {
     expect(a.screen()).toEqual(b.screen());
     expect(b.scrollback()[0]).toBe("boot");
   });
+
+  it("preserves every line in scrollback when a burst exceeds one screen", async () => {
+    const viewer = new Viewer(30, 4);
+    const r = new PaneRenderer();
+    const initial = snap(["boot", "$ burst", "", ""], {
+      cursorX: 7,
+      cursorY: 1,
+    });
+    await viewer.write(r.render(initial, { cols: 30, rows: 4 }));
+
+    const lines = Array.from({ length: 120 }, (_, i) => `line-${i + 1}`);
+    const after = snap([...lines.slice(-3), "$ "], {
+      cursorX: 2,
+      cursorY: 3,
+      history: ["boot", ...lines.slice(0, -3)],
+    });
+    const out = r.render(after, { cols: 30, rows: 4 });
+    expect(out).not.toContain("\x1b[2J");
+    await viewer.write(out);
+
+    expect(viewer.screen()).toEqual(["line-118", "line-119", "line-120", "$"]);
+    expect(viewer.scrollback()).toEqual(["boot", ...lines.slice(0, 117)]);
+  });
 });
