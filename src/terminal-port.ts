@@ -90,15 +90,24 @@ export async function pickTerminalPort(opts: {
   );
 }
 
+/**
+ * What servers print when their port is taken: Bun and Node name the errno;
+ * ttyd's libwebsockets reports the failed bind, for example
+ * `lws_socket_bind: ERROR on binding fd 12 to port 7681 (-1 98)`.
+ */
+const PORT_IN_USE_TEXT: readonly RegExp[] = [
+  /EADDRINUSE|address already in use/i,
+  /(?:is )?port \d+ in use/i,
+  /ERROR on binding fd \d+ to port \d+/i,
+];
+
 /** Whether a terminal server that just exited failed because its port was taken. */
 export function exitedForPortInUse(
   exitCode: number | null,
   stderr: string,
 ): boolean {
   if (exitCode === PORT_IN_USE_EXIT_CODE) return true;
-  return /EADDRINUSE|address already in use|port \d+ in use|is port \d+ in use/i.test(
-    stderr,
-  );
+  return PORT_IN_USE_TEXT.some((pattern) => pattern.test(stderr));
 }
 
 const SOURCE_LINE = /^\s*\d+\s*\|/;

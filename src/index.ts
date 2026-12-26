@@ -1758,9 +1758,9 @@ export class WeztermSessionProvider implements SessionProvider {
       })();
     }
 
-    // Give the server a moment to bind the port, then confirm it survived.
-    await sleep(500);
-    if (!child.pid || child.exitCode !== null || !isProcessAlive(child.pid)) {
+    // A server that exited is reported with its plain reason, and whether its
+    // port was taken, so the caller can try another port.
+    const exitedResult = async () => {
       // Let the stderr of a process that already exited arrive in full.
       await Promise.race([stderrDone, sleep(200)]);
       const exitCode = child.exitCode;
@@ -1771,14 +1771,24 @@ export class WeztermSessionProvider implements SessionProvider {
         stderr: terminalStartReason(stderrText),
       });
       return {
-        ok: false,
+        ok: false as const,
         portInUse: exitedForPortInUse(exitCode, stderrText),
         exitCode,
         reason: terminalStartReason(stderrText),
         serverName,
       };
-    }
+    };
+    const hasExited = () =>
+      !child.pid || child.exitCode !== null || !isProcessAlive(child.pid);
+
+    // Give the server a moment to bind the port, then confirm it survived.
+    await sleep(500);
+    if (hasExited()) return exitedResult();
     if (paneServer && !(await waitForTerminalServer(port))) {
+      // A server that is slow to bind (a loaded machine) can still find the
+      // port taken and exit after the first check: that is a failed start
+      // too, never a dead PID handed back as a running terminal.
+      if (hasExited()) return exitedResult();
       this.log.warn("terminal server is slow to answer; continuing", {
         sessionId: opts.sessionId,
         port,
