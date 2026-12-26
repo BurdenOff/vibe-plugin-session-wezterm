@@ -2,19 +2,23 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 
 import {
   CTRL_C_METADATA_KEY,
+  CTRL_C_UNAVAILABLE_KEY,
   consoleWrapperArgv,
   containsCtrlC,
   interruptUnsupportedReason,
+  resolveWrapperRuntime,
+  windowsComspec,
   windowsPaneShell,
 } from "../src/console-ctrl.js";
 import {
   kernel32SetIgnoreCtrlC,
   parseWrapArgs,
   runConsoleWrapper,
+  shellEnv,
   systemDeps,
 } from "../src/console-wrap.js";
 import type { ConsoleWrapDeps } from "../src/console-wrap.js";
-import { WeztermSessionProvider } from "../src/index.js";
+import { WeztermSessionProvider, attachRuntimeEnv } from "../src/index.js";
 
 describe("BOFF-35971: the Windows pane program", () => {
   it("uses the chosen shell, then ComSpec, then cmd.exe", () => {
@@ -30,11 +34,123 @@ describe("BOFF-35971: the Windows pane program", () => {
     expect(windowsPaneShell(undefined, {})).toBe("cmd.exe");
   });
 
-  it("wraps the shell when the wrapper ships, and not otherwise", () => {
+  const bun = { kind: "bun", bun: "C:\\bun.exe" } as const;
+  const standalone = {
+    kind: "standalone",
+    binary: "C:\\Program Files\\VibeControls\\vibe-windows-x64.exe",
+  } as const;
+
+  it("wraps the shell with Bun when the wrapper ships, and not otherwise", () => {
     expect(
-      consoleWrapperArgv("C:\\bun.exe", "C:\\p\\wrap.js", ["cmd.exe"]),
-    ).toEqual(["C:\\bun.exe", "C:\\p\\wrap.js", "--", "cmd.exe"]);
-    expect(consoleWrapperArgv("C:\\bun.exe", null, ["cmd.exe"])).toBeNull();
+      consoleWrapperArgv(bun, "C:\\p\\wrap.js", ["cmd.exe"], "cmd.exe"),
+    ).toEqual({
+      wrapped: true,
+      argv: ["C:\\bun.exe", "C:\\p\\wrap.js", "--", "cmd.exe"],
+    });
+    const missing = consoleWrapperArgv(bun, null, ["cmd.exe"], "cmd.exe");
+    expect(missing.wrapped).toBe(false);
+    expect(missing.wrapped ? "" : missing.reason).toContain(
+      "console-wrap script",
+    );
+  });
+
+  it("starts the standalone binary as Bun through cmd.exe with BUN_BE_BUN=1", () => {
+    expect(
+      consoleWrapperArgv(
+        standalone,
+        "C:\\Users\\me\\plugins\\console-wrap.js",
+        ["pwsh.exe", "-NoExit", "-EncodedCommand", "SQBFAFgA"],
+        "C:\\Windows\\system32\\cmd.exe",
+      ),
+    ).toEqual({
+      wrapped: true,
+      argv: [
+        "C:\\Windows\\system32\\cmd.exe",
+        "/d",
+        "/c",
+        "set",
+        "BUN_BE_BUN=1&&",
+        "C:\\Program Files\\VibeControls\\vibe-windows-x64.exe",
+        "C:\\Users\\me\\plugins\\console-wrap.js",
+        "--",
+        "pwsh.exe",
+        "-NoExit",
+        "-EncodedCommand",
+        "SQBFAFgA",
+      ],
+    });
+  });
+
+  it("falls back when the launcher line is too long for cmd.exe", () => {
+    const result = consoleWrapperArgv(
+      standalone,
+      "C:\\p\\wrap.js",
+      ["pwsh.exe", "-EncodedCommand", "A".repeat(8100)],
+      "cmd.exe",
+    );
+    expect(result).toEqual({
+      wrapped: false,
+      reason: "the command line is too long for cmd.exe",
+    });
+  });
+
+  it("falls back to the direct start when cmd.exe cannot pass a path", () => {
+    for (const bad of [
+      "C:\\a&b\\wrap.js",
+      "C:\\100%\\wrap.js",
+      'C:\\"q"\\w.js',
+    ]) {
+      const result = consoleWrapperArgv(
+        standalone,
+        bad,
+        ["cmd.exe"],
+        "cmd.exe",
+      );
+      expect(result.wrapped).toBe(false);
+      expect(result.wrapped ? "" : result.reason).toContain(bad);
+    }
+    // A real Bun gets the path as an argument, so it needs no such check.
+    expect(
+      consoleWrapperArgv(bun, "C:\\a&b\\wrap.js", ["cmd.exe"], "cmd.exe")
+        .wrapped,
+    ).toBe(true);
+  });
+
+  it("picks the agent's Bun, then Bun on PATH, then the standalone binary", () => {
+    const none = () => null;
+    expect(resolveWrapperRuntime("C:\\tools\\bun.exe", none)).toEqual({
+      kind: "bun",
+      bun: "C:\\tools\\bun.exe",
+    });
+    expect(resolveWrapperRuntime("/usr/local/bin/bun", none)).toEqual({
+      kind: "bun",
+      bun: "/usr/local/bin/bun",
+    });
+    expect(
+      resolveWrapperRuntime(
+        "C:\\x\\vibe-windows-x64.exe",
+        () => "C:\\b\\bun.exe",
+      ),
+    ).toEqual({ kind: "bun", bun: "C:\\b\\bun.exe" });
+    // The standalone binary, with no Bun on PATH (the MSI and the Windows
+    // download): never handed a script without BUN_BE_BUN.
+    expect(resolveWrapperRuntime("C:\\x\\vibe-windows-x64.exe", none)).toEqual({
+      kind: "standalone",
+      binary: "C:\\x\\vibe-windows-x64.exe",
+    });
+  });
+
+  it("uses ComSpec for the launcher, else cmd.exe", () => {
+    expect(windowsComspec({ ComSpec: " C:\\W\\cmd.exe " })).toBe(
+      "C:\\W\\cmd.exe",
+    );
+    expect(windowsComspec({ COMSPEC: "D:\\cmd.exe" })).toBe("D:\\cmd.exe");
+    expect(windowsComspec({})).toBe("cmd.exe");
+  });
+
+  it("gives the attach bridge BUN_BE_BUN only under the standalone binary", () => {
+    expect(attachRuntimeEnv(standalone)).toEqual({ BUN_BE_BUN: "1" });
+    expect(attachRuntimeEnv(bun)).toEqual({});
   });
 
   it("finds Ctrl+C in typed bytes", () => {
@@ -54,6 +170,26 @@ describe("BOFF-35971: which sessions cannot be interrupted", () => {
     expect(reason).toContain("vibe session kill");
   });
 
+  it("names a new pane started without the helper, with the reason", () => {
+    const reason = interruptUnsupportedReason("s2", "win32", {
+      ...legacy,
+      [CTRL_C_METADATA_KEY]: false,
+      [CTRL_C_UNAVAILABLE_KEY]: "the path C:\\a&b contains characters",
+    });
+    expect(reason).toContain("Ctrl+C was sent to session s2");
+    expect(reason).toContain(
+      "could not start the session through its Ctrl+C helper (the path C:\\a&b contains characters)",
+    );
+    expect(reason).toContain("vibe session kill");
+    expect(reason).not.toContain("older version");
+    expect(
+      interruptUnsupportedReason("s2", "win32", {
+        ...legacy,
+        [CTRL_C_METADATA_KEY]: false,
+      }),
+    ).toContain("Ctrl+C helper. Use");
+  });
+
   it("accepts wrapped panes, adopted workspaces, pane-less sessions and other systems", () => {
     expect(
       interruptUnsupportedReason("s1", "win32", {
@@ -69,6 +205,12 @@ describe("BOFF-35971: which sessions cannot be interrupted", () => {
     ).toBeNull();
     expect(interruptUnsupportedReason("s1", "win32", undefined)).toBeNull();
     expect(interruptUnsupportedReason("s1", "linux", legacy)).toBeNull();
+    expect(
+      interruptUnsupportedReason("s1", "linux", {
+        ...legacy,
+        [CTRL_C_METADATA_KEY]: false,
+      }),
+    ).toBeNull();
     expect(interruptUnsupportedReason("s1", "darwin", legacy)).toBeNull();
   });
 });
@@ -155,6 +297,31 @@ describe("BOFF-35971: the console wrapper", () => {
 });
 
 describe("BOFF-35971: the wrapper's system calls", () => {
+  it("hands the shell the environment without BUN_BE_BUN", () => {
+    expect(
+      shellEnv({
+        PATH: "C:\\x",
+        BUN_BE_BUN: "1",
+        Bun_Be_Bun: "1",
+        GONE: undefined,
+      }),
+    ).toEqual({ PATH: "C:\\x" });
+  });
+
+  it("starts the shell without BUN_BE_BUN", async () => {
+    process.env.BUN_BE_BUN = "1";
+    try {
+      const code = await systemDeps().spawnShell([
+        process.execPath,
+        "-e",
+        "process.exit(process.env.BUN_BE_BUN === undefined ? 5 : 6)",
+      ]);
+      expect(code).toBe(5);
+    } finally {
+      delete process.env.BUN_BE_BUN;
+    }
+  });
+
   it("calls SetConsoleCtrlHandler(NULL, flag), loading kernel32 once", () => {
     const seen: Array<[null, number]> = [];
     let opened = 0;
@@ -282,6 +449,79 @@ describe("BOFF-35971: Windows sessions start through the wrapper", () => {
     expect(
       calls.filter((c) => c.cmd.includes("send-text")).map((c) => c.stdin),
     ).toEqual(["\x03", "\x03"]);
+  });
+
+  /** Runs `fn` as the standalone `vibe` binary with no Bun on PATH. */
+  async function asStandaloneBinary(
+    execPath: string,
+    fn: () => Promise<void>,
+  ): Promise<void> {
+    const exec = Object.getOwnPropertyDescriptor(process, "execPath");
+    const path = process.env.PATH;
+    Object.defineProperty(process, "execPath", { value: execPath });
+    process.env.PATH = "";
+    try {
+      await fn();
+    } finally {
+      if (exec) Object.defineProperty(process, "execPath", exec);
+      process.env.PATH = path;
+    }
+  }
+
+  it("starts the wrapper through cmd.exe with BUN_BE_BUN=1 under the standalone binary", async () => {
+    const binary = "C:\\Program Files\\VibeControls\\vibe-windows-x64.exe";
+    await asStandaloneBinary(binary, async () => {
+      const { provider } = setupProvider();
+      const info = await provider.create({
+        id: "sess0001",
+        name: "msi",
+        shell: "cmd.exe",
+      });
+      const spawn = calls.find((c) => c.cmd.includes("spawn"));
+      const program = spawn?.cmd.slice(spawn.cmd.indexOf("--") + 1) ?? [];
+      expect(program[0]).toMatch(/cmd\.exe$/i);
+      expect(program.slice(1, 5)).toEqual([
+        "/d",
+        "/c",
+        "set",
+        "BUN_BE_BUN=1&&",
+      ]);
+      expect(program[5]).toBe(binary);
+      expect(program[6]).toMatch(/console-wrap\.(ts|js)$/);
+      expect(program.slice(7)).toEqual(["--", "cmd.exe"]);
+      // Never the binary with a script path and no BUN_BE_BUN: the CLI would
+      // reject it and the pane would close at once.
+      expect(program[0]).not.toBe(binary);
+      expect(info.metadata?.[CTRL_C_METADATA_KEY]).toBe(true);
+      await provider.sendInterrupt("sess0001");
+    });
+  });
+
+  it("falls back to the direct start, and says so on interrupt, when cmd.exe cannot pass the binary's path", async () => {
+    await asStandaloneBinary("C:\\R&D\\vibe-windows-x64.exe", async () => {
+      const { provider } = setupProvider();
+      const info = await provider.create({
+        id: "sess0001",
+        name: "odd-path",
+        shell: "cmd.exe",
+      });
+      const spawn = calls.find((c) => c.cmd.includes("spawn"));
+      expect(spawn?.cmd.slice(spawn.cmd.indexOf("--") + 1)).toEqual([
+        "cmd.exe",
+      ]);
+      expect(info.metadata?.[CTRL_C_METADATA_KEY]).toBe(false);
+      expect(String(info.metadata?.[CTRL_C_UNAVAILABLE_KEY])).toContain(
+        "C:\\R&D\\vibe-windows-x64.exe",
+      );
+      calls = [];
+      await expect(provider.sendInterrupt("sess0001")).rejects.toThrow(
+        /could not start the session through its Ctrl\+C helper/,
+      );
+      // The byte was still typed.
+      expect(
+        calls.filter((c) => c.cmd.includes("send-text")).map((c) => c.stdin),
+      ).toEqual(["\x03"]);
+    });
   });
 
   it("reports that Ctrl+C cannot stop programs in an older session", async () => {

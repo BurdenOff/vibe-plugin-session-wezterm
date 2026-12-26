@@ -18,6 +18,9 @@
 /** Session metadata key set on panes started through the wrapper. */
 export const CTRL_C_METADATA_KEY = "windowsCtrlC";
 
+/** Session metadata key with the reason a pane was started without it. */
+export const CTRL_C_UNAVAILABLE_KEY = "windowsCtrlCUnavailable";
+
 /** The Ctrl+C byte a terminal sends. */
 const CTRL_C = "\x03";
 
@@ -31,22 +34,114 @@ export function windowsPaneShell(
 ): string {
   const chosen = shell?.trim();
   if (chosen) return chosen;
-  const comspec = env.ComSpec?.trim() || env.COMSPEC?.trim();
-  return comspec || "cmd.exe";
+  return windowsComspec(env);
 }
 
 /**
- * The argv `wezterm cli spawn --` gets for a Windows pane: Bun, the wrapper
- * script, `--`, then the shell's program and arguments. Null when the wrapper script is not shipped
- * next to the plugin, in which case the pane starts the shell directly.
+ * How the wrapper script is run.
+ *
+ * - `bun`: a real Bun runtime (the agent's own when it runs on Bun, else the
+ *   `bun` on PATH) runs the script directly.
+ * - `standalone`: the agent is the single-file `vibe` binary (the Windows
+ *   download and the FluidGrids robot MSI). It embeds Bun but runs the script
+ *   only with `BUN_BE_BUN=1` in its environment; without it the binary treats
+ *   the script path as a CLI command and the pane dies at once. `wezterm cli
+ *   spawn` cannot set environment variables, so the pane starts through
+ *   `cmd.exe /d /c set BUN_BE_BUN=1&& <binary> <script> -- <shell>`.
+ */
+export type WrapperRuntime =
+  { kind: "bun"; bun: string } | { kind: "standalone"; binary: string };
+
+/**
+ * Pick the runtime for the wrapper: the running executable when it is Bun,
+ * else `bun` from PATH, else the running executable as a standalone binary
+ * (every agent runs on Bun, so a non-Bun executable is the compiled `vibe`).
+ */
+export function resolveWrapperRuntime(
+  execPath: string,
+  whichBun: () => string | null,
+): WrapperRuntime {
+  const exeName = execPath.split(/[\\/]/).pop() ?? "";
+  if (/^bun(\.exe)?$/i.test(exeName)) return { kind: "bun", bun: execPath };
+  const onPath = whichBun();
+  if (onPath) return { kind: "bun", bun: onPath };
+  return { kind: "standalone", binary: execPath };
+}
+
+/**
+ * Characters that cmd.exe would read as syntax in the launcher's command
+ * line. wezterm quotes an argument only when it holds spaces, and cmd.exe
+ * does not understand the backslash-escaped quotes it would add, so such
+ * paths cannot be passed through the launcher safely.
+ */
+const CMD_UNSAFE = /["%^&|<>!\r\n]/;
+
+/** Longest command line cmd.exe accepts, with room for its own prefix. */
+const CMD_MAX_LINE = 8000;
+
+/** The result of building a Windows pane command. */
+export type PaneCommand =
+  { wrapped: true; argv: string[] } | { wrapped: false; reason: string };
+
+/**
+ * The argv `wezterm cli spawn --` gets for a Windows pane: the wrapper
+ * script run by `runtime`, `--`, then the shell. When the wrapper cannot be
+ * used, `reason` says why and the pane starts the shell directly (Ctrl+C
+ * then does not stop programs in it, and interrupts say so).
  */
 export function consoleWrapperArgv(
-  bun: string,
+  runtime: WrapperRuntime,
   wrapperScript: string | null,
   program: string[],
-): string[] | null {
-  if (!wrapperScript) return null;
-  return [bun, wrapperScript, "--", ...program];
+  comspec: string,
+): PaneCommand {
+  if (!wrapperScript) {
+    return {
+      wrapped: false,
+      reason: "the console-wrap script is not shipped next to the plugin",
+    };
+  }
+  if (runtime.kind === "bun") {
+    return {
+      wrapped: true,
+      argv: [runtime.bun, wrapperScript, "--", ...program],
+    };
+  }
+  const unsafe = [runtime.binary, wrapperScript, ...program].find((part) =>
+    CMD_UNSAFE.test(part),
+  );
+  if (unsafe !== undefined) {
+    return {
+      wrapped: false,
+      reason: `"${unsafe}" contains characters cmd.exe cannot pass to the Ctrl+C helper`,
+    };
+  }
+  const argv = [
+    comspec,
+    "/d",
+    "/c",
+    "set",
+    "BUN_BE_BUN=1&&",
+    runtime.binary,
+    wrapperScript,
+    "--",
+    ...program,
+  ];
+  // cmd.exe refuses a command line longer than 8191 characters.
+  if (argv.join(" ").length > CMD_MAX_LINE) {
+    return {
+      wrapped: false,
+      reason: "the command line is too long for cmd.exe",
+    };
+  }
+  return { wrapped: true, argv };
+}
+
+/** The cmd.exe that runs the standalone launcher: %ComSpec%, else cmd.exe. */
+export function windowsComspec(
+  env: Record<string, string | undefined>,
+): string {
+  return env.ComSpec?.trim() || env.COMSPEC?.trim() || "cmd.exe";
 }
 
 /**
@@ -64,6 +159,18 @@ export function interruptUnsupportedReason(
   if (metadata.adopted === true) return null;
   if (typeof metadata.weztermPaneId !== "number") return null;
   if (metadata[CTRL_C_METADATA_KEY] === true) return null;
+  if (metadata[CTRL_C_METADATA_KEY] === false) {
+    const why =
+      typeof metadata[CTRL_C_UNAVAILABLE_KEY] === "string"
+        ? ` (${metadata[CTRL_C_UNAVAILABLE_KEY]})`
+        : "";
+    return (
+      `Ctrl+C was sent to session ${sessionId}, but Windows ignores it for ` +
+      `programs running in this session: the agent could not start the ` +
+      `session through its Ctrl+C helper${why}. Use \`vibe session kill\` to ` +
+      "stop a program that does not end, and see the agent log for details."
+    );
+  }
   return (
     `Ctrl+C was sent to session ${sessionId}, but Windows ignores it for ` +
     "programs running in this session: it was started by an older version " +

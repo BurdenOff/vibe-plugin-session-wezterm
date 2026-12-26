@@ -14,7 +14,7 @@
 import { spawn as spawnChild } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join as joinPath } from "node:path";
+import { dirname, join as joinPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Elysia } from "elysia";
 import type {
@@ -59,10 +59,14 @@ import {
 import { commandInput, encodeKeys } from "./keys.js";
 import {
   CTRL_C_METADATA_KEY,
+  CTRL_C_UNAVAILABLE_KEY,
   consoleWrapperArgv,
   containsCtrlC,
   interruptUnsupportedReason,
+  resolveWrapperRuntime,
+  windowsComspec,
   windowsPaneShell,
+  type WrapperRuntime,
 } from "./console-ctrl.js";
 import {
   TERMINAL_START_ATTEMPTS,
@@ -416,11 +420,27 @@ function bundledScriptPath(base: string): string | null {
   return null;
 }
 
-/** The Bun runtime the agent runs on, used to start the attach bridge. */
-function bunExecutable(): string {
-  const exe = process.execPath;
-  if (/^bun(\.exe)?$/i.test(basename(exe))) return exe;
-  return Bun.which("bun", { PATH: process.env.PATH }) ?? exe;
+/**
+ * The Bun that runs the plugin's helper scripts (attach bridge, pane server,
+ * Ctrl+C wrapper): the agent's own Bun, else `bun` on PATH, else the
+ * standalone `vibe` binary, which needs BUN_BE_BUN=1 (see console-ctrl.ts).
+ */
+function helperRuntime(): WrapperRuntime {
+  return resolveWrapperRuntime(process.execPath, () =>
+    Bun.which("bun", { PATH: process.env.PATH }),
+  );
+}
+
+/**
+ * Environment the attach bridge needs from whoever starts it (ttyd, or the
+ * plugin for the pane server): BUN_BE_BUN=1 when the runtime is the
+ * standalone `vibe` binary, so the binary runs the script instead of reading
+ * it as a CLI command. The bridge removes it again for its own children.
+ */
+export function attachRuntimeEnv(
+  runtime: WrapperRuntime = helperRuntime(),
+): Record<string, string> {
+  return runtime.kind === "standalone" ? { BUN_BE_BUN: "1" } : {};
 }
 
 /**
@@ -463,8 +483,9 @@ async function waitForTerminalServer(
 export function paneAttachCommand(paneId: number): string[] | null {
   const script = attachScriptPath();
   if (!script) return null;
+  const runtime = helperRuntime();
   return [
-    bunExecutable(),
+    runtime.kind === "bun" ? runtime.bun : runtime.binary,
     script,
     "--pane",
     String(paneId),
@@ -1154,7 +1175,7 @@ export class WeztermSessionProvider implements SessionProvider {
     // windows-env.ts). No value goes on argv or through send-text. The
     // variables are NOT passed as the client's OS env: a client that
     // auto-starts the mux server would hand them to every later pane.
-    let ctrlCWrapped = false;
+    let ctrlC: Record<string, unknown> = {};
     const envBundle =
       muxReady && sanitizedEnv && !isWindows()
         ? writeSelfUnlinkingEnvFile(sanitizedEnv)
@@ -1194,19 +1215,26 @@ export class WeztermSessionProvider implements SessionProvider {
           },
         );
       }
-      const wrapped = consoleWrapperArgv(
-        bunExecutable(),
+      const pane = consoleWrapperArgv(
+        helperRuntime(),
         consoleWrapScriptPath(),
         windowsEnv?.program ?? [windowsPaneShell(config.shell, process.env)],
+        windowsComspec(process.env),
       );
-      if (wrapped) {
-        ctrlCWrapped = true;
-        args.push("--", ...wrapped);
+      if (pane.wrapped) {
+        ctrlC = { [CTRL_C_METADATA_KEY]: true };
+        args.push("--", ...pane.argv);
       } else {
+        // The old direct start keeps the pane working; interrupts then say
+        // that Ctrl+C cannot stop programs here, and why.
         this.log.warn(
-          "console-wrap script not found next to the plugin; Ctrl+C will not stop programs in this session",
+          `Starting the session without the Ctrl+C helper because ${pane.reason}; Ctrl+C will not stop programs in it`,
           { id },
         );
+        ctrlC = {
+          [CTRL_C_METADATA_KEY]: false,
+          [CTRL_C_UNAVAILABLE_KEY]: pane.reason,
+        };
         if (windowsEnv) args.push("--", ...windowsEnv.program);
         else if (config.shell) args.push("--", config.shell);
       }
@@ -1289,9 +1317,7 @@ export class WeztermSessionProvider implements SessionProvider {
         weztermWorkspace: workspaceName,
         shell: config.shell,
         size: config.size,
-        ...(paneId !== null && ctrlCWrapped
-          ? { [CTRL_C_METADATA_KEY]: true }
-          : {}),
+        ...(paneId !== null ? ctrlC : {}),
         ...(paneId === null
           ? {
               terminalOnly: true,
@@ -1672,6 +1698,7 @@ export class WeztermSessionProvider implements SessionProvider {
       ttydEnv.WEZTERM_UNIX_SOCKET =
         process.env.WEZTERM_UNIX_SOCKET || "managed-by-vibecontrols";
     }
+    if (attach) Object.assign(ttydEnv, attachRuntimeEnv());
     ttydEnv.TERM_PROGRAM = "WezTerm";
     ttydEnv.VIBECONTROLS_PROVIDER = "wezterm";
 

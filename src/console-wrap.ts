@@ -4,6 +4,9 @@
  *
  *   bun dist/console-wrap.js -- <shell>
  *
+ * or, from the standalone `vibe` binary, through
+ * `cmd.exe /d /c set BUN_BE_BUN=1&& vibe.exe dist/console-wrap.js -- <shell>`.
+ *
  * Windows copies a process's "ignore Ctrl+C" flag into every child it starts.
  * The mux server usually runs with that flag set (it was started detached, in
  * a new process group), so shells started straight from it never stop on
@@ -107,13 +110,33 @@ export function kernel32SetIgnoreCtrlC(
   };
 }
 
+/**
+ * The shell's environment: the wrapper's own, without `BUN_BE_BUN`. The
+ * launcher of the standalone `vibe` binary sets it so the binary runs this
+ * script; left in place, every `vibe` command typed into the shell would act
+ * as the bun CLI instead. Windows names are matched without case.
+ */
+export function shellEnv(
+  env: Record<string, string | undefined>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || key.toUpperCase() === "BUN_BE_BUN") continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 /** The real system calls, used when the wrapper runs as a program. */
 export function systemDeps(): ConsoleWrapDeps {
   return {
     platform: process.platform,
     setIgnoreCtrlC: kernel32SetIgnoreCtrlC(),
     spawnShell: (argv) =>
-      Bun.spawn(argv, { stdio: ["inherit", "inherit", "inherit"] }).exited,
+      Bun.spawn(argv, {
+        stdio: ["inherit", "inherit", "inherit"],
+        env: shellEnv(process.env),
+      }).exited,
     ignoreSignal: (signal) => {
       process.on(signal, () => {});
     },
