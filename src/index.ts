@@ -1426,13 +1426,21 @@ export class WeztermSessionProvider implements SessionProvider {
     ]);
   }
 
-  async toggleMouse(_sessionId: string): Promise<boolean> {
-    // WezTerm always has mouse support enabled — this is a no-op.
-    // Return true to indicate mouse is on.
-    this.log.debug("toggleMouse is a no-op for wezterm (always enabled)", {
-      sessionId: _sessionId,
+  /**
+   * WezTerm sessions have no mouse mode to switch. The web terminal shows the
+   * pane through the attach bridge (and on Windows through the plugin's own
+   * pane page): the wheel always scrolls that page's history, and mouse
+   * events are not passed to the pane. Answering `true` here made the agent
+   * report "Mouse mode is on" while nothing changed (BOFF-35863), so the
+   * state is reported as it is: off, and it stays off. The agent answers a
+   * request to turn it on with "Mouse mode stays off for this kind of
+   * session", and `getCapabilities()` tells it not to offer the switch.
+   */
+  async toggleMouse(sessionId: string): Promise<boolean> {
+    this.log.debug("toggleMouse: WezTerm sessions have no mouse mode", {
+      sessionId,
     });
-    return true;
+    return false;
   }
 
   async getTerminationStatus(
@@ -2120,7 +2128,8 @@ export class WeztermSessionProvider implements SessionProvider {
     return {
       provider: "wezterm",
       features: {
-        mouse: true,
+        // No mouse mode switch: see toggleMouse (BOFF-35863).
+        mouse: false,
         resize: true,
         capture: true,
         webTerminal: true,
