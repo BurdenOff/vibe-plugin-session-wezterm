@@ -109,6 +109,23 @@ describe("terminal start failures (BOFF-35861)", () => {
     expect(exitedForPortInUse(1, "error: pane 4 not found")).toBe(false);
   });
 
+  it("recognises ttyd's bind failure on Linux as a taken port", () => {
+    // Seen with ttyd 1.7.7 (libwebsockets 4.3.3) on the Linux test machine
+    // when another process held the port.
+    const stderr = [
+      "[2026/12/26 20:53:58:5215] N: __lws_lc_tag:  ++ [vh|1|default|127.0.0.1|127.0.0.1|47917] (2)",
+      "[2026/12/26 20:53:58:5216] E: [null wsi]: lws_socket_bind: ERROR on binding fd 12 to port 47917 (-1 98)",
+      "[2026/12/26 20:53:58:5216] E: [vh|1|default|127.0.0.1|127.0.0.1|47917]: lws_create_vhost: init server failed",
+    ].join("\n");
+    expect(exitedForPortInUse(1, stderr)).toBe(true);
+    expect(
+      exitedForPortInUse(
+        1,
+        "[2026/12/26 20:53:58:5216] E: lws_create_context: failed to create vhost",
+      ),
+    ).toBe(false);
+  });
+
   it("drops bundled source lines and stack frames from the reason", () => {
     const stderr = [
       '186 |   <meta charset="utf-8">',

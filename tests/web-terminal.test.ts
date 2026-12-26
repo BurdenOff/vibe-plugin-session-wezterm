@@ -337,4 +337,48 @@ describe("BOFF-33846: commands and keys reach the pane as keystrokes", () => {
       internal.ttydPids.clear();
     }
   }, 30_000);
+
+  it("counts a server that exits after a slow start as a failed start and tries another port (BOFF-35861)", async () => {
+    const origServer = process.env.VIBE_WEZTERM_TERMINAL_SERVER;
+    process.env.VIBE_WEZTERM_TERMINAL_SERVER = "builtin";
+    const spawned: string[][] = [];
+    // First start: alive at the first check, never answers, then exits with
+    // the port-in-use code (a loaded machine where another profile won the
+    // port). Second start: it runs.
+    let starts = 0;
+    Bun.spawn = ((cmd: string[]) => {
+      spawned.push(cmd);
+      starts++;
+      if (starts === 1) {
+        const exitAt = Date.now() + 1500;
+        return {
+          pid: process.pid,
+          get exitCode() {
+            return Date.now() >= exitAt ? 3 : null;
+          },
+          stderr: undefined,
+        } as unknown as ReturnType<typeof Bun.spawn>;
+      }
+      return {
+        pid: process.pid,
+        exitCode: null,
+        stderr: undefined,
+      } as unknown as ReturnType<typeof Bun.spawn>;
+    }) as typeof Bun.spawn;
+
+    const { provider, internal } = setupProvider();
+    try {
+      await provider.create({ id: "sess0003", name: "web", shell: "/bin/sh" });
+      const info = await provider.startTerminal("sess0003");
+      expect(spawned).toHaveLength(2);
+      const portOf = (cmd: string[]) => Number(cmd[cmd.indexOf("--port") + 1]);
+      expect(info.port).toBe(portOf(spawned[1] ?? []));
+      expect(info.port).not.toBe(portOf(spawned[0] ?? []));
+    } finally {
+      if (origServer === undefined)
+        delete process.env.VIBE_WEZTERM_TERMINAL_SERVER;
+      else process.env.VIBE_WEZTERM_TERMINAL_SERVER = origServer;
+      internal.ttydPids.clear();
+    }
+  }, 30_000);
 });
