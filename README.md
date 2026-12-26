@@ -45,11 +45,23 @@ This plugin registers a `session` provider with the following capabilities:
 | `execute(id, command)` | Send a command to a WezTerm session                                   |
 | `sendKeys(id, keys)`   | Send tmux-style key names or literal text                             |
 | `capture(id)`          | Capture current terminal output                                       |
+| `getScrollback(id, n)` | The last `n` lines, including the scrollback above the screen         |
 | `startTerminal(id)`    | Start a ttyd web terminal attached to the session's pane              |
 | `stopTerminal(id)`     | Stop the ttyd process for a session                                   |
 | `healthCheck()`        | Check WezTerm and ttyd health                                         |
 | `getSystemSessions()`  | List all system WezTerm workspaces                                    |
 | `getSystemTerminals()` | List all running ttyd processes                                       |
+
+## Environment variables
+
+A vibe's environment variables (and a session's own) are set inside the new pane's shell; values never go on a command line, through `send-text` or into a log.
+
+- **Linux and macOS**: the shell sources a private (`0600`) temporary file and deletes it before it starts.
+- **Windows, cmd.exe**: the pane starts `cmd.exe /v:off /k` on a private temporary batch file of `set` lines that deletes itself. cmd.exe cannot hold values with line breaks, non-ASCII characters or more than 8000 characters; those are left out and reported.
+- **Windows, PowerShell** (`powershell.exe`, `pwsh.exe`): a short `-EncodedCommand` reads a private temporary JSON file, sets every variable and deletes the file. Any value works.
+- Other Windows shells, and sessions that attach to a WezTerm workspace that is already running, cannot receive the variables.
+
+When a variable could not be set, the agent answers `environmentApplied: false` with a message that says what to change (for example, pick PowerShell as the session's shell), and the VibeControls app shows it on the session. Without a configured shell, Windows sessions with variables start the shell named by `ComSpec` (normally cmd.exe).
 
 ## Requirements
 
