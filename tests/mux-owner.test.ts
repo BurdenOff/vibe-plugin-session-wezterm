@@ -5,7 +5,10 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  type MuxOwnerRecord,
   listMuxServerPids,
+  ownedMuxPid,
+  panesBesidesStartup,
   pickStartedMuxPid,
   releaseOwnedMuxServer,
   stopOwnedMuxServer,
@@ -202,5 +205,92 @@ describe("releaseOwnedMuxServer", () => {
       }),
     ).toBeNull();
     expect(store.peek()).toEqual(record);
+  });
+});
+
+describe("the server's own startup pane never keeps it running (BOFF-35909)", () => {
+  // Seen on Windows: a fresh wezterm-mux-server opens pane 0 (cmd.exe in the
+  // "default" workspace) by itself. Counting it as a pane left behind kept
+  // the server, its OpenConsole and cmd.exe running after `vibe stop`.
+  const store = (value: MuxOwnerRecord | null) => ({
+    value,
+    async get() {
+      return this.value;
+    },
+    async delete() {
+      this.value = null;
+      return true;
+    },
+  });
+
+  test("an agent stop with no sessions left stops the server and its startup pane", async () => {
+    const s = store({ pid: 4140, startedAt: "t", startupPaneIds: [0] });
+    const killed: number[] = [];
+    expect(
+      await releaseOwnedMuxServer({
+        store: s,
+        livePids: () => [4140],
+        panesLeft: (record) => panesBesidesStartup([0], record, "win32"),
+        kill: (pid) => {
+          killed.push(pid);
+          return true;
+        },
+      }),
+    ).toBe("wezterm-mux-server (PID 4140)");
+    expect(killed).toEqual([4140]);
+    expect(s.value).toBeNull();
+  });
+
+  test("sessions survive an agent stop: their panes keep the server", async () => {
+    const s = store({ pid: 4140, startedAt: "t", startupPaneIds: [0] });
+    expect(
+      await releaseOwnedMuxServer({
+        store: s,
+        livePids: () => [4140],
+        panesLeft: (record) => panesBesidesStartup([0, 1, 2], record, "win32"),
+        kill: () => {
+          throw new Error("must not kill");
+        },
+      }),
+    ).toBeNull();
+    expect(s.value?.pid).toBe(4140);
+  });
+
+  test("records written before the fix count pane 0 as the startup pane on Windows only", () => {
+    const legacy: MuxOwnerRecord = { pid: 4140, startedAt: "t" };
+    expect(panesBesidesStartup([0], legacy, "win32")).toBe(0);
+    expect(panesBesidesStartup([0, 3], legacy, "win32")).toBe(1);
+    expect(panesBesidesStartup([0], legacy, "linux")).toBe(1);
+    expect(panesBesidesStartup([0], null, "win32")).toBe(1);
+    expect(panesBesidesStartup(null, legacy, "win32")).toBeNull();
+  });
+
+  test("on Windows the spawned process is the server, even when another account starts one at the same time", () => {
+    expect(
+      ownedMuxPid({
+        platform: "win32",
+        spawnedPid: 4140,
+        before: [10],
+        after: [10, 4140, 5200],
+      }),
+    ).toBe(4140);
+    // Without a usable spawned PID the difference is used, and only when it
+    // is certain.
+    expect(
+      ownedMuxPid({
+        platform: "win32",
+        spawnedPid: undefined,
+        before: [10],
+        after: [10, 4140, 5200],
+      }),
+    ).toBeNull();
+    expect(
+      ownedMuxPid({
+        platform: "linux",
+        spawnedPid: 77,
+        before: [10],
+        after: [10, 900],
+      }),
+    ).toBe(900);
   });
 });

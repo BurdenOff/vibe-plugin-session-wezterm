@@ -46,7 +46,8 @@ import {
 } from "./env-security.js";
 import {
   listMuxServerPids,
-  pickStartedMuxPid,
+  ownedMuxPid,
+  panesBesidesStartup,
   releaseOwnedMuxServer,
   stopOwnedMuxServer,
   type MuxOwnerRecord,
@@ -730,12 +731,20 @@ export function paneSizeConfigArgs(size?: {
  * How many panes the mux serves, or null when `wezterm cli list` failed, so
  * that callers can tell "no panes" from "could not ask" (BOFF-33848).
  */
-function weztermPaneCount(): number | null {
+/** IDs of the panes open in the mux, or null when it could not be asked. */
+function weztermPaneIds(): number[] | null {
   try {
     const raw = weztermCliExec(["list", "--format", "json"]).trim();
-    if (raw === "" || raw === "[]") return 0;
+    if (raw === "" || raw === "[]") return [];
     const panes = JSON.parse(raw) as unknown;
-    return Array.isArray(panes) ? panes.length : null;
+    if (!Array.isArray(panes)) return null;
+    return panes
+      .map((p: unknown) =>
+        p && typeof p === "object" && "pane_id" in p
+          ? Number((p as { pane_id: unknown }).pane_id)
+          : Number.NaN,
+      )
+      .filter((id) => Number.isInteger(id));
   } catch {
     return null;
   }
@@ -915,7 +924,7 @@ export class WeztermSessionProvider implements SessionProvider {
       const stopped = await releaseOwnedMuxServer({
         store: this.muxStore,
         livePids: muxServerPids,
-        panesLeft: weztermPaneCount,
+        panesLeft: (record) => panesBesidesStartup(weztermPaneIds(), record),
         kill: endProcess,
       });
       if (stopped) this.log.info(`Stopped ${stopped}`);
@@ -998,12 +1007,17 @@ export class WeztermSessionProvider implements SessionProvider {
     //    left in it. A server the user started, or one still serving their
     //    own panes, is left alone (BOFF-33848).
     try {
-      const stopped = stopOwnedMuxServer({
-        record: (await this.muxStore?.get()) ?? null,
-        livePids: muxServerPids(),
-        panesLeft: weztermListPanes().length,
-        kill: endProcess,
-      });
+      const record = (await this.muxStore?.get()) ?? null;
+      const panesLeft = panesBesidesStartup(weztermPaneIds(), record);
+      const stopped =
+        panesLeft === null
+          ? null
+          : stopOwnedMuxServer({
+              record,
+              livePids: muxServerPids(),
+              panesLeft,
+              kill: endProcess,
+            });
       if (stopped) reaped.push(stopped);
     } catch (err) {
       this.log.warn("nuke: failed to stop wezterm-mux-server", {
@@ -1104,6 +1118,11 @@ export class WeztermSessionProvider implements SessionProvider {
       // If a shell is specified, use it as the program to run
       args.push("--", config.shell);
     }
+
+    // The server may have been stopped since this agent started (another
+    // profile that started it stopped with no sessions left): start it again
+    // rather than failing the new session (BOFF-35909).
+    await this.ensureMuxServer();
 
     let paneId: number | null = null;
     let createError: string | undefined;
@@ -2518,6 +2537,7 @@ export class WeztermSessionProvider implements SessionProvider {
       const muxPidsBefore = muxServerPids();
 
       const muxServer = resolveWeztermTool("wezterm-mux-server");
+      let spawnedPid: number | undefined;
       if (isWindows()) {
         const child = spawnChild(muxServer, [], {
           detached: true,
@@ -2530,6 +2550,7 @@ export class WeztermSessionProvider implements SessionProvider {
           });
         });
         child.unref();
+        spawnedPid = child.pid;
       } else {
         const result = Bun.spawnSync([muxServer, "--daemonize"], {
           stdout: "pipe",
@@ -2553,7 +2574,7 @@ export class WeztermSessionProvider implements SessionProvider {
 
       if (ready) {
         this.log.info("wezterm-mux-server started successfully");
-        await this.recordStartedMux(muxPidsBefore);
+        await this.recordStartedMux(muxPidsBefore, spawnedPid);
       } else {
         throw new Error("wezterm-mux-server started but not responding to CLI");
       }
@@ -2566,11 +2587,22 @@ export class WeztermSessionProvider implements SessionProvider {
   }
 
   /** Store the PID of the wezterm-mux-server this plugin just started. */
-  private async recordStartedMux(before: number[]): Promise<void> {
-    const pid = pickStartedMuxPid(before, muxServerPids());
+  private async recordStartedMux(
+    before: number[],
+    spawnedPid: number | undefined,
+  ): Promise<void> {
+    const pid = ownedMuxPid({
+      platform: process.platform,
+      spawnedPid,
+      before,
+      after: muxServerPids(),
+    });
     if (pid === null || !this.muxStore) return;
+    // The server is new, so every pane in it now is one it opened by itself
+    // (on Windows a cmd.exe pane in the "default" workspace).
+    const startupPaneIds = weztermPaneIds() ?? [];
     try {
-      await this.muxStore.set({ pid, startedAt: nowISO() });
+      await this.muxStore.set({ pid, startedAt: nowISO(), startupPaneIds });
     } catch (err) {
       this.log.warn("Could not record the wezterm-mux-server PID", {
         error: String(err),

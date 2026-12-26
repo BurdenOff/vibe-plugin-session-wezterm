@@ -13,6 +13,13 @@
 export interface MuxOwnerRecord {
   pid: number;
   startedAt: string;
+  /**
+   * Panes the server opened by itself when it started. wezterm-mux-server on
+   * Windows always opens a cmd.exe pane in the "default" workspace; that pane
+   * is part of the server, not a session, so it never keeps the server
+   * running (BOFF-35909). Missing in records written before that fix.
+   */
+  startupPaneIds?: number[];
 }
 
 /** Runs a command and returns its stdout, or null when it failed. */
@@ -75,6 +82,47 @@ export function pickStartedMuxPid(
   return fresh.length === 1 ? (fresh[0] ?? null) : null;
 }
 
+/**
+ * The PID of the server this plugin started. On Windows the plugin starts
+ * wezterm-mux-server itself (no --daemonize fork), so the PID of the spawned
+ * process is the server; the tasklist difference is only a fallback there,
+ * because tasklist also shows other accounts' servers that may start at the
+ * same moment (BOFF-35909).
+ */
+export function ownedMuxPid(opts: {
+  platform: NodeJS.Platform;
+  spawnedPid: number | undefined;
+  before: readonly number[];
+  after: readonly number[];
+}): number | null {
+  if (
+    opts.platform === "win32" &&
+    opts.spawnedPid !== undefined &&
+    opts.after.includes(opts.spawnedPid)
+  ) {
+    return opts.spawnedPid;
+  }
+  return pickStartedMuxPid(opts.before, opts.after);
+}
+
+/**
+ * Panes in the mux that belong to sessions or to the user: every pane but
+ * the ones the server opened by itself at start. Null when the panes could
+ * not be listed (BOFF-35909).
+ */
+export function panesBesidesStartup(
+  paneIds: readonly number[] | null,
+  record: MuxOwnerRecord | null,
+  platform: NodeJS.Platform = process.platform,
+): number | null {
+  if (paneIds === null) return null;
+  // Records written before BOFF-35909 have no list. On Windows the server's
+  // own pane is always the first pane it opened, pane 0.
+  const legacy = platform === "win32" ? [0] : [];
+  const startup = new Set(record?.startupPaneIds ?? (record ? legacy : []));
+  return paneIds.filter((id) => !startup.has(id)).length;
+}
+
 export interface StopOwnedMuxDeps {
   record: MuxOwnerRecord | null;
   /** Running wezterm-mux-server PIDs right now. */
@@ -111,10 +159,11 @@ export interface ReleaseOwnedMuxDeps {
   /** Running wezterm-mux-server PIDs right now. */
   livePids: () => readonly number[];
   /**
-   * Panes still open in the mux, or null when the mux could not be asked.
-   * Null keeps the server: a failed listing must never end the user's panes.
+   * Panes still open in the mux besides the server's own startup panes of
+   * `record`, or null when the mux could not be asked. Null keeps the
+   * server: a failed listing must never end the user's panes.
    */
-  panesLeft: () => number | null;
+  panesLeft: (record: MuxOwnerRecord) => number | null;
   kill: (pid: number) => boolean;
 }
 
@@ -135,7 +184,7 @@ export async function releaseOwnedMuxServer(
     await deps.store?.delete();
     return null;
   }
-  const panesLeft = deps.panesLeft();
+  const panesLeft = deps.panesLeft(record);
   if (panesLeft === null) return null;
   const stopped = stopOwnedMuxServer({
     record,
