@@ -101,7 +101,9 @@ export function renderTerminalPage(assets: {
   // Open link, Copy link and Scroll to bottom; OSC 52; the ready message the
   // app waits for). The helper finds the terminal through window.term, the
   // name ttyd's page uses, so publish it before the terminal opens.
-  window.term = term;
+  // A fault in the helper must never stop this page from opening the
+  // terminal, so the assignment (which runs the helper's setter) is guarded.
+  try { window.term = term; } catch (e) { /* the terminal works without the helper */ }
   var isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
   var linkMod = isMac ? "Cmd" : "Ctrl";
   var hint = null;

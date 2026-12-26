@@ -66,7 +66,13 @@ function clientScript(): string {
 
 function run(
   platform: string,
-  opts: { clipboardFails?: boolean } = {},
+  opts: {
+    clipboardFails?: boolean;
+    prepare?: (
+      win: Record<string, unknown>,
+      term: { open: () => void },
+    ) => void;
+  } = {},
 ): Harness {
   const byId: Record<string, FakeElement> = {
     terminal: element("terminal"),
@@ -159,6 +165,7 @@ function run(
     addEventListener() {},
   });
   window.window = window;
+  opts.prepare?.(window, term);
   runInNewContext(clientScript(), window);
   return {
     window,
@@ -177,6 +184,25 @@ function run(
 }
 
 describe("BOFF-35863: Windows pane page behaviour", () => {
+  it("still opens the terminal when the agent's helper throws on attach", () => {
+    let opened = false;
+    const h = run("Win32", {
+      prepare(win, term) {
+        Object.defineProperty(win, "term", {
+          configurable: true,
+          set() {
+            throw new Error("helper fault");
+          },
+        });
+        term.open = () => {
+          opened = true;
+        };
+      },
+    });
+    expect(h.linkHandler).toBeDefined();
+    expect(opened).toBe(true);
+  });
+
   it("publishes the terminal as window.term for the agent's page helper (menu)", () => {
     const h = run("Win32");
     expect(h.window.term).toBe(h.term);
