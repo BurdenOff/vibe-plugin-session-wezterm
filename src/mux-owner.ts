@@ -13,13 +13,12 @@
 export interface MuxOwnerRecord {
   pid: number;
   startedAt: string;
-  /**
-   * Panes the server opened by itself when it started. wezterm-mux-server on
-   * Windows always opens a cmd.exe pane in the "default" workspace; that pane
-   * is part of the server, not a session, so it never keeps the server
-   * running (BOFF-35909). Missing in records written before that fix.
-   */
-  startupPaneIds?: number[];
+}
+
+/** One pane of the mux, as `wezterm cli list --format json` reports it. */
+export interface MuxPane {
+  paneId: number;
+  workspace: string;
 }
 
 /** Runs a command and returns its stdout, or null when it failed. */
@@ -27,18 +26,43 @@ export type RunCommand = (cmd: string[]) => string | null;
 
 const MUX_IMAGE = "wezterm-mux-server";
 
-/** Process IDs of the current user's running wezterm-mux-server processes. */
+/**
+ * The Windows account this process runs as, in the `DOMAIN\user` form that
+ * tasklist's USERNAME filter takes, or null when it cannot be told.
+ */
+export function currentWindowsAccount(
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  const user = env.USERNAME?.trim();
+  if (!user) return null;
+  const domain = env.USERDOMAIN?.trim();
+  return domain ? `${domain}\\${user}` : user;
+}
+
+/**
+ * Process IDs of the current user's running wezterm-mux-server processes.
+ *
+ * Only this account's servers are listed: an elevated agent sees every
+ * account's processes, and a PID recorded before a reboot can belong to
+ * another account's server by then, so an unfiltered list could make a
+ * teardown end someone else's server (BOFF-35909). When the account cannot
+ * be told on Windows, nothing is listed, so nothing is stopped.
+ */
 export function listMuxServerPids(
   platform: NodeJS.Platform,
   run: RunCommand,
+  windowsAccount: string | null = platform === "win32"
+    ? currentWindowsAccount()
+    : null,
 ): number[] {
   if (platform === "win32") {
-    // tasklist lists only processes the caller may see; for a standard user
-    // that is their own session's processes.
+    if (!windowsAccount) return [];
     const out = run([
       "tasklist.exe",
       "/FI",
       `IMAGENAME eq ${MUX_IMAGE}.exe`,
+      "/FI",
+      `USERNAME eq ${windowsAccount}`,
       "/FO",
       "CSV",
       "/NH",
@@ -106,21 +130,89 @@ export function ownedMuxPid(opts: {
 }
 
 /**
+ * The panes in the JSON of `wezterm cli list --format json`. Entries without
+ * a numeric pane ID are skipped; anything but an array gives null, so a
+ * caller never mistakes an unreadable answer for "no panes".
+ */
+export function parseMuxPanes(raw: string): MuxPane[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const panes: MuxPane[] = [];
+  for (const entry of parsed as unknown[]) {
+    if (!entry || typeof entry !== "object") continue;
+    const { pane_id: paneId, workspace } = entry as {
+      pane_id?: unknown;
+      workspace?: unknown;
+    };
+    if (typeof paneId !== "number" || !Number.isInteger(paneId)) continue;
+    panes.push({
+      paneId,
+      workspace: typeof workspace === "string" ? workspace : "",
+    });
+  }
+  return panes;
+}
+
+/** Workspaces of VibeControls sessions are named `vibe-<id>`. */
+const SESSION_WORKSPACE_PREFIX = "vibe-";
+
+/**
+ * Whether `pane` is the one wezterm-mux-server opens by itself when it starts
+ * with an empty mux. On Windows that is always a cmd.exe pane with ID 0 (pane
+ * IDs count up from 0 in each server) outside any session workspace. It is
+ * recognised by what it is, not by when it was seen, so a slow start or a
+ * session another profile opened meanwhile cannot be mistaken for it
+ * (BOFF-35909). A pane in a `vibe-*` workspace is always a session.
+ */
+export function isServerStartupPane(
+  pane: MuxPane,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return (
+    platform === "win32" &&
+    pane.paneId === 0 &&
+    !pane.workspace.startsWith(SESSION_WORKSPACE_PREFIX)
+  );
+}
+
+/**
  * Panes in the mux that belong to sessions or to the user: every pane but
- * the ones the server opened by itself at start. Null when the panes could
- * not be listed (BOFF-35909).
+ * the server's own startup pane. Null when the panes could not be listed.
  */
 export function panesBesidesStartup(
-  paneIds: readonly number[] | null,
-  record: MuxOwnerRecord | null,
+  panes: readonly MuxPane[] | null,
   platform: NodeJS.Platform = process.platform,
 ): number | null {
-  if (paneIds === null) return null;
-  // Records written before BOFF-35909 have no list. On Windows the server's
-  // own pane is always the first pane it opened, pane 0.
-  const legacy = platform === "win32" ? [0] : [];
-  const startup = new Set(record?.startupPaneIds ?? (record ? legacy : []));
-  return paneIds.filter((id) => !startup.has(id)).length;
+  if (panes === null) return null;
+  return panes.filter((pane) => !isServerStartupPane(pane, platform)).length;
+}
+
+/**
+ * After this plugin started wezterm-mux-server on Windows: wait until the
+ * server has opened its startup pane, so that pane gets ID 0 and the first
+ * session never races it. The server answers the CLI before it opens that
+ * pane. Returns whether the pane was seen; a server that opens none (a user
+ * `mux-startup` handler) just costs the wait.
+ */
+export async function waitForStartupPane(deps: {
+  listPanes: () => readonly MuxPane[] | null;
+  sleep: (ms: number) => Promise<void>;
+  timeoutMs?: number;
+  stepMs?: number;
+}): Promise<boolean> {
+  const step = deps.stepMs ?? 200;
+  const rounds = Math.max(1, Math.ceil((deps.timeoutMs ?? 5000) / step));
+  for (let i = 0; i < rounds; i++) {
+    const panes = deps.listPanes();
+    if (panes && panes.length > 0) return true;
+    await deps.sleep(step);
+  }
+  return false;
 }
 
 export interface StopOwnedMuxDeps {
