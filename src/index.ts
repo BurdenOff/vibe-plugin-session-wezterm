@@ -44,6 +44,7 @@ import {
   sanitizeSessionEnvironment,
   writeSelfUnlinkingEnvFile,
 } from "./env-security.js";
+import { prepareWindowsEnvLaunch } from "./windows-env.js";
 import {
   listMuxServerPids,
   ownedMuxPid,
@@ -1063,6 +1064,17 @@ export class WeztermSessionProvider implements SessionProvider {
         const adopted = await this.adopt(target, config.name);
         if (sanitizedEnv) {
           this.sessionEnvs.set(adopted.id, sanitizedEnv);
+          // The workspace's shell is already running, so it cannot receive
+          // new variables; say so instead of reporting them as applied.
+          return {
+            ...adopted,
+            metadata: {
+              ...adopted.metadata,
+              environmentApplied: false,
+              environmentNotAppliedReason:
+                "The session attached to a WezTerm workspace that was already running, so the vibe's environment variables did not reach its shell. Start a new session to get them.",
+            },
+          };
         }
         return adopted;
       }
@@ -1117,19 +1129,51 @@ export class WeztermSessionProvider implements SessionProvider {
       });
     }
 
-    // Inject environment securely: on POSIX mux daemons, source & immediately
-    // unlink a 0600 temp env file before exec'ing the shell (zero argv leak,
-    // zero send-text echo/injection). Always pass OS env on the child process
-    // as well (and on startTerminal's ttyd process).
+    // Inject environment securely, inside the pane: the pane's shell is
+    // started by the mux server, which never inherits the environment of this
+    // `wezterm cli` client (BOFF-25788). On POSIX the shell sources and
+    // immediately unlinks a 0600 temp env file before exec'ing the shell; on
+    // Windows cmd.exe / PowerShell read and delete a private temp file (see
+    // windows-env.ts). No value goes on argv or through send-text. The
+    // variables are NOT passed as the client's OS env: a client that
+    // auto-starts the mux server would hand them to every later pane.
     const envBundle =
       muxReady && sanitizedEnv && !isWindows()
         ? writeSelfUnlinkingEnvFile(sanitizedEnv)
         : null;
+    const windowsEnv =
+      muxReady && sanitizedEnv && isWindows()
+        ? prepareWindowsEnvLaunch(
+            sanitizedEnv,
+            config.shell?.trim() || process.env.ComSpec || "cmd.exe",
+          )
+        : null;
+    const envFiles = {
+      scheduleFallbackCleanup: () => {
+        envBundle?.scheduleFallbackCleanup();
+        windowsEnv?.scheduleFallbackCleanup();
+      },
+      cleanup: () => {
+        envBundle?.cleanup();
+        windowsEnv?.cleanup();
+      },
+    };
     if (envBundle) {
       args.push(
         "--",
         ...buildPosixEnvWrapperArgs(envBundle.filePath, config.shell),
       );
+    } else if (windowsEnv) {
+      args.push("--", ...windowsEnv.program);
+      if (windowsEnv.notApplied.length > 0) {
+        this.log.warn(
+          "Some environment variables cannot be set in this shell",
+          {
+            id,
+            keys: windowsEnv.notApplied,
+          },
+        );
+      }
     } else if (config.shell) {
       // If a shell is specified, use it as the program to run
       args.push("--", config.shell);
@@ -1139,11 +1183,12 @@ export class WeztermSessionProvider implements SessionProvider {
       try {
         // wezterm cli spawn returns the pane_id of the created pane. The size
         // overrides give the pane the requested size (default 120x30).
-        const paneIdStr = weztermExec(
-          [...paneSizeConfigArgs(config.size), "cli", ...args],
-          sanitizedEnv,
-        );
-        envBundle?.scheduleFallbackCleanup();
+        const paneIdStr = weztermExec([
+          ...paneSizeConfigArgs(config.size),
+          "cli",
+          ...args,
+        ]);
+        envFiles.scheduleFallbackCleanup();
         paneId = parseInt(paneIdStr.trim(), 10);
         if (isNaN(paneId)) {
           throw new Error(
@@ -1163,7 +1208,7 @@ export class WeztermSessionProvider implements SessionProvider {
         await sleep(100);
         const recovered = this.findPaneInWorkspace(workspaceName);
         if (recovered) {
-          envBundle?.scheduleFallbackCleanup();
+          envFiles.scheduleFallbackCleanup();
           paneId = recovered.pane_id;
           this.log.warn("Recovered wezterm pane after spawn reported failure", {
             id,
@@ -1172,7 +1217,7 @@ export class WeztermSessionProvider implements SessionProvider {
             createError,
           });
         } else {
-          envBundle?.cleanup();
+          envFiles.cleanup();
         }
       }
     }
@@ -1212,6 +1257,14 @@ export class WeztermSessionProvider implements SessionProvider {
           ? {
               terminalOnly: true,
               weztermCreateError: createError ?? "wezterm pane was not created",
+            }
+          : {}),
+        // Variables the pane's shell could not take (names only, BOFF-25788).
+        // A ttyd-backed record (no pane) gets them through ttyd's own env.
+        ...(paneId !== null && windowsEnv?.reason
+          ? {
+              environmentApplied: false,
+              environmentNotAppliedReason: windowsEnv.reason,
             }
           : {}),
       },
@@ -2258,9 +2311,17 @@ export class WeztermSessionProvider implements SessionProvider {
 
     this.log.debug("Getting scrollback", { sessionId, lines });
     try {
-      // WezTerm get-text captures the full scrollback by default;
-      // we trim to the requested number of lines from the end
-      const output = weztermCliExec(["get-text", "--pane-id", String(paneId)]);
+      // get-text returns only the visible screen unless --start-line goes
+      // back into the scrollback (negative numbers are scrollback rows), so
+      // ask for `lines` rows above the screen and trim to the last `lines`
+      // (BOFF-25784). The `=` form keeps the negative number from being read
+      // as a flag.
+      const output = weztermCliExec([
+        "get-text",
+        "--pane-id",
+        String(paneId),
+        `--start-line=-${Math.max(1, Math.floor(lines))}`,
+      ]);
       const allLines = output.split("\n");
       const sliced = allLines.slice(-lines);
       return sliced.join("\n");

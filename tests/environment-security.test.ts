@@ -110,9 +110,14 @@ describe("BOFF-25788: wezterm secure environment injection", () => {
         expect(call.cmd).not.toContain("send-text");
       }
 
-      // Spawn call received OS env with secret
+      // The variables go to the pane through the self-deleting env file, not
+      // as the OS env of the `wezterm cli` client: a client that starts the
+      // mux server would hand them to every later pane (BOFF-25788).
       const spawnCall = spawnSyncCalls.find((c) => c.cmd.includes("spawn"));
-      expect(spawnCall?.env?.API_SECRET).toBe(secretVal);
+      expect(spawnCall).toBeDefined();
+      expect(spawnCall?.env?.API_SECRET).toBeUndefined();
+      expect(spawnCall?.cmd).toContain("/bin/sh");
+      expect(info.metadata).not.toHaveProperty("environmentApplied");
 
       // Metadata & persistence & logs NEVER contain secret
       expect(JSON.stringify(info)).not.toContain(secretVal);
