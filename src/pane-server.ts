@@ -96,13 +96,70 @@ export function renderTerminalPage(assets: {
   };
   var term = new Terminal({ fontSize: 14, scrollback: 10000, cursorBlink: true, allowProposedApi: false,
     macOptionClickForcesSelection: true, rightClickSelectsWord: true, theme: THEMES.dark });
+  // The agent adds its terminal page helper to this page as it does to the
+  // Linux and macOS page (right-click menu with Copy, Paste, Select all,
+  // Open link, Copy link and Scroll to bottom; OSC 52; the ready message the
+  // app waits for). The helper finds the terminal through window.term, the
+  // name ttyd's page uses, so publish it before the terminal opens.
+  // A fault in the helper must never stop this page from opening the
+  // terminal, so the assignment (which runs the helper's setter) is guarded.
+  try { window.term = term; } catch (e) { /* the terminal works without the helper */ }
+  var isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+  var linkMod = isMac ? "Cmd" : "Ctrl";
+  var hint = null;
+  function hideHint() { if (hint) hint.hidden = true; }
+  function showHint(text, x, y) {
+    if (!hint) {
+      hint = document.createElement("div");
+      hint.id = "hint";
+      hint.setAttribute("role", "tooltip");
+      document.body.appendChild(hint);
+    }
+    hint.textContent = text;
+    hint.style.left = Math.max(0, Math.min(x + 12, window.innerWidth - 280)) + "px";
+    hint.style.top = Math.max(0, y + 16) + "px";
+    hint.hidden = false;
+  }
   var fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
+  // Links open with Ctrl+click (Cmd+click on macOS) as on the Linux page, so
+  // a click that only focuses the terminal never opens a tab. Only http and
+  // https addresses open, in a new tab without access back to this page.
   term.loadAddon(new WebLinksAddon.WebLinksAddon(function (event, uri) {
-    var w = window.open();
-    if (w) { w.opener = null; w.location.href = uri; }
+    if (!(isMac ? event.metaKey : event.ctrlKey)) return;
+    var url;
+    try { url = new URL(uri); } catch (e) { return; }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return;
+    hideHint();
+    var w = window.open(url.href, "_blank", "noopener,noreferrer");
+    if (w) { try { w.opener = null; } catch (e) { /* already detached */ } }
+  }, {
+    hover: function (event, uri) { showHint(linkMod + "+click to open " + uri, event.clientX, event.clientY); },
+    leave: hideHint
   }));
   term.open(document.getElementById("terminal"));
+  // Copy on select, as on the Linux page: when a mouse selection ends, the
+  // selected text goes to the clipboard and a short note says so. Ctrl+C
+  // and the right-click menu still copy as well.
+  var copiedTimer = null;
+  function copied(text) {
+    var note = document.getElementById("copied");
+    note.textContent = text;
+    note.hidden = false;
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(function () { note.hidden = true; }, 1500);
+  }
+  term.element.addEventListener("mouseup", function (event) {
+    if (event.button !== 0) return;
+    setTimeout(function () {
+      if (!term.hasSelection()) return;
+      var text = term.getSelection();
+      if (!text || !navigator.clipboard || !navigator.clipboard.writeText) return;
+      navigator.clipboard.writeText(text).then(function () { copied("Copied"); }, function () {
+        copied("The browser blocked the copy: press " + (isMac ? "Cmd+C" : "Ctrl+C") + " to copy the selection.");
+      });
+    }, 0);
+  });
   var status = document.getElementById("status");
   var socket = null;
   var retry = 0;
@@ -200,11 +257,17 @@ export function renderTerminalPage(assets: {
   #status { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 10;
     padding: 6px 12px; border-radius: 6px; background: rgba(0, 0, 0, 0.75); color: #eeeeee;
     font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #hint { position: fixed; z-index: 20; pointer-events: none; padding: 2px 8px; border-radius: 4px;
+    background: #cccccc; color: #1e1e1e; font: 12px system-ui, sans-serif; opacity: 0.95; }
+  #copied { position: absolute; right: 16px; bottom: 12px; z-index: 10; padding: 4px 10px; border-radius: 6px;
+    background: rgba(0, 0, 0, 0.75); color: #eeeeee; font: 12px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <div id="terminal"></div>
 <div id="status" role="status" hidden></div>
+<div id="copied" role="status" hidden></div>
 ${assets.scripts.map((s) => `<script>${inlineSafe(s)}</script>`).join("\n")}
 <script>${inlineSafe(client)}</script>
 </body>
