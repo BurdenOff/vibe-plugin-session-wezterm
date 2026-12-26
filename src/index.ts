@@ -58,6 +58,13 @@ import {
 } from "./mux-owner.js";
 import { commandInput, encodeKeys } from "./keys.js";
 import {
+  CTRL_C_METADATA_KEY,
+  consoleWrapperArgv,
+  containsCtrlC,
+  interruptUnsupportedReason,
+  windowsPaneShell,
+} from "./console-ctrl.js";
+import {
   TERMINAL_START_ATTEMPTS,
   exitedForPortInUse,
   isTerminalPortFree,
@@ -387,9 +394,19 @@ export function webTerminalMode(
 
 /** The attach bridge shipped next to this module (dist/attach.js, or src/attach.ts in development). */
 function attachScriptPath(): string | null {
+  return bundledScriptPath("attach");
+}
+
+/** The Windows Ctrl+C shell wrapper shipped next to this module (BOFF-35971). */
+function consoleWrapScriptPath(): string | null {
+  return bundledScriptPath("console-wrap");
+}
+
+/** A script shipped next to this module: `<base>.js` in dist, `<base>.ts` in development. */
+function bundledScriptPath(base: string): string | null {
   try {
     const here = dirname(fileURLToPath(import.meta.url));
-    for (const name of ["attach.js", "attach.ts"]) {
+    for (const name of [`${base}.js`, `${base}.ts`]) {
       const candidate = joinPath(here, name);
       if (existsSync(candidate)) return candidate;
     }
@@ -1137,6 +1154,7 @@ export class WeztermSessionProvider implements SessionProvider {
     // windows-env.ts). No value goes on argv or through send-text. The
     // variables are NOT passed as the client's OS env: a client that
     // auto-starts the mux server would hand them to every later pane.
+    let ctrlCWrapped = false;
     const envBundle =
       muxReady && sanitizedEnv && !isWindows()
         ? writeSelfUnlinkingEnvFile(sanitizedEnv)
@@ -1163,9 +1181,11 @@ export class WeztermSessionProvider implements SessionProvider {
         "--",
         ...buildPosixEnvWrapperArgs(envBundle.filePath, config.shell),
       );
-    } else if (windowsEnv) {
-      args.push("--", ...windowsEnv.program);
-      if (windowsEnv.notApplied.length > 0) {
+    } else if (isWindows()) {
+      // Windows: start the shell (with the vibe's variables, when it has any)
+      // through the Ctrl+C wrapper, so Ctrl+C stops programs running in it
+      // (BOFF-35971; see console-ctrl.ts).
+      if (windowsEnv && windowsEnv.notApplied.length > 0) {
         this.log.warn(
           "Some environment variables cannot be set in this shell",
           {
@@ -1173,6 +1193,22 @@ export class WeztermSessionProvider implements SessionProvider {
             keys: windowsEnv.notApplied,
           },
         );
+      }
+      const wrapped = consoleWrapperArgv(
+        bunExecutable(),
+        consoleWrapScriptPath(),
+        windowsEnv?.program ?? [windowsPaneShell(config.shell, process.env)],
+      );
+      if (wrapped) {
+        ctrlCWrapped = true;
+        args.push("--", ...wrapped);
+      } else {
+        this.log.warn(
+          "console-wrap script not found next to the plugin; Ctrl+C will not stop programs in this session",
+          { id },
+        );
+        if (windowsEnv) args.push("--", ...windowsEnv.program);
+        else if (config.shell) args.push("--", config.shell);
       }
     } else if (config.shell) {
       // If a shell is specified, use it as the program to run
@@ -1253,6 +1289,9 @@ export class WeztermSessionProvider implements SessionProvider {
         weztermWorkspace: workspaceName,
         shell: config.shell,
         size: config.size,
+        ...(paneId !== null && ctrlCWrapped
+          ? { [CTRL_C_METADATA_KEY]: true }
+          : {}),
         ...(paneId === null
           ? {
               terminalOnly: true,
@@ -1422,10 +1461,14 @@ export class WeztermSessionProvider implements SessionProvider {
     const paneId = this.requirePaneId(session);
 
     this.log.debug("Sending keys", { sessionId, length: keys.length });
+    let unsupported: string | null = null;
     try {
       // tmux key names (Enter, C-c, Up, F5, ...) become the bytes of those
       // keys; any other text is typed as it is.
-      weztermSendText(paneId, encodeKeys(keys));
+      const bytes = encodeKeys(keys);
+      weztermSendText(paneId, bytes);
+      if (containsCtrlC(bytes))
+        unsupported = this.interruptUnsupported(session);
     } catch (err) {
       this.log.error("Failed to send keys", {
         sessionId,
@@ -1435,6 +1478,7 @@ export class WeztermSessionProvider implements SessionProvider {
         cause: err,
       });
     }
+    if (unsupported) throw new Error(unsupported);
   }
 
   async sendInterrupt(sessionId: string): Promise<void> {
@@ -1454,6 +1498,20 @@ export class WeztermSessionProvider implements SessionProvider {
         { cause: err },
       );
     }
+    const unsupported = this.interruptUnsupported(session);
+    if (unsupported) throw new Error(unsupported);
+  }
+
+  /**
+   * Why Ctrl+C typed into this session cannot stop a running program, or
+   * null when it can (BOFF-35971).
+   */
+  private interruptUnsupported(session: SessionInfo): string | null {
+    return interruptUnsupportedReason(
+      session.id,
+      process.platform,
+      session.metadata,
+    );
   }
 
   async captureOutput(sessionId: string): Promise<string> {
