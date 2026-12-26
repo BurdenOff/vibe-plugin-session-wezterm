@@ -18,6 +18,8 @@
  */
 import { readPane, sendToPane } from "./pane-cli.js";
 import type { PaneTarget } from "./pane-cli.js";
+import { PaneSizer } from "./pane-resize.js";
+import type { ResizeResult } from "./pane-resize.js";
 import { startPaneServer } from "./pane-server.js";
 import { PaneRenderer } from "./pane-view.js";
 import type { ViewSize } from "./pane-view.js";
@@ -91,11 +93,22 @@ export interface AttachIo {
 export async function runAttach(
   opts: AttachOptions,
   io: AttachIo = { input: process.stdin, output: process.stdout },
+  resize?: (
+    target: AttachOptions,
+    tabId: number,
+    size: ViewSize,
+  ) => Promise<ResizeResult>,
 ): Promise<number> {
   const viewSize = (): ViewSize => ({
     cols: io.output.columns || 80,
     rows: io.output.rows || 24,
   });
+  // The pane takes this viewer's size when it connects, resizes or types,
+  // so the viewer that is used last decides it (BOFF-33846).
+  // stderr is the viewer's own terminal here, so a failed resize is not
+  // printed (it would garble the mirrored screen); the pane keeps its size.
+  const sizer = new PaneSizer(opts, resize);
+  sizer.want(viewSize());
   const renderer = new PaneRenderer();
   const encoder = new TextEncoder();
   let running = true;
@@ -132,6 +145,7 @@ export async function runAttach(
 
   if (io.input.isTTY && io.input.setRawMode) io.input.setRawMode(true);
   io.input.on("data", (chunk: Buffer | string) => {
+    sizer.claim();
     pending.push(typeof chunk === "string" ? encoder.encode(chunk) : chunk);
     void flushInput();
   });
@@ -140,7 +154,10 @@ export async function runAttach(
     wakeUp();
   });
   io.input.resume();
-  io.output.on("resize", wakeUp);
+  io.output.on("resize", () => {
+    sizer.want(viewSize());
+    wakeUp();
+  });
 
   let failures = 0;
   let quiet = 0;
@@ -165,6 +182,11 @@ export async function runAttach(
       }
     } else {
       failures = 0;
+      void sizer
+        .sync({ tabId: snap.tabId, cols: snap.cols, rows: snap.rows })
+        .then((resized) => {
+          if (resized) wakeUp();
+        });
       const out = renderer.render(snap, viewSize());
       if (out.length > 0) {
         io.output.write(out);

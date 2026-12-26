@@ -21,6 +21,8 @@ npm install -g @vibecontrols/vibe-plugin-session-wezterm
 - **WezTerm Sessions** -- Create, manage, and destroy WezTerm terminal sessions via workspaces
 - **Cross-Platform** -- Works on Windows, macOS, and Linux (unlike tmux which is Unix-only)
 - **Web terminal on the real session** -- ttyd serves the browser terminal and runs a small attach bridge that shows the session's WezTerm pane and types into it, so every tab, every reconnect and the CLI (`vibe session exec`, `capture`) work on the same shell
+- **Terminal follows your window** -- The session's pane takes the size of the browser terminal that connected, was resized or typed last (like tmux's `window-size latest`), so long lines wrap at the edge of your window instead of being cut off
+- **Copy and paste on Windows** -- In the built-in Windows terminal page, select with the mouse and press Ctrl+Shift+C (or Ctrl+C while text is selected) to copy; Ctrl+V, Ctrl+Shift+V and Shift+Insert paste once
 - **Headless Operation** -- Uses `wezterm-mux-server` for headless session management; shells keep running when the browser disconnects
 - **Keys like tmux** -- `vibe session keys` accepts tmux key names (`Enter`, `C-c`, `Up`, `F5`, `M-x`); other text is typed as is
 - **Clean teardown** -- `vibe uninstall` and `vibe nuke` close the panes of every VibeControls session and stop the `wezterm-mux-server` this plugin started; when the agent stops (`vibe stop`, `vibe kill`, or `vibe uninstall --keep-data`) that server is also stopped once no panes are left in it. A server you started yourself, or one still holding your own panes, keeps running

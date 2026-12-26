@@ -13,6 +13,8 @@ import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 
 import { parseAttachArgs, runAttach } from "../src/attach.js";
+import type { ResizeResult } from "../src/pane-resize.js";
+import type { ViewSize } from "../src/pane-view.js";
 
 describe("BOFF-33846: attach bridge arguments", () => {
   it("reads the pane id and the wezterm path", () => {
@@ -135,6 +137,54 @@ describe.skipIf(process.platform === "win32")(
       writeFileSync(join(dir, "list.json"), pane(6));
       expect(await done).toBe(0);
       expect(output.data).toContain("This VibeControls session has ended");
+    });
+
+    it("resizes the pane to this viewer on connect, on resize and when it types again", async () => {
+      const { dir, bin } = setup();
+      const withTab = (cols: number, rows: number) =>
+        JSON.stringify([
+          {
+            pane_id: 5,
+            tab_id: 2,
+            cursor_x: 0,
+            cursor_y: 0,
+            size: { rows, cols },
+          },
+        ]);
+      writeFileSync(join(dir, "list.json"), withTab(120, 30));
+      const calls: string[] = [];
+      const resize = (_t: unknown, tabId: number, size: ViewSize) => {
+        calls.push(`${tabId}:${size.cols}x${size.rows}`);
+        writeFileSync(join(dir, "list.json"), withTab(size.cols, size.rows));
+        return Promise.resolve<ResizeResult>({ ok: true });
+      };
+      const input = new PassThrough();
+      const output = new FakeOutput();
+      const done = runAttach(
+        { paneId: 5, wezterm: bin },
+        { input, output },
+        resize,
+      );
+      await until(() => calls.length === 1);
+      expect(calls).toEqual(["2:30x4"]);
+
+      output.columns = 44;
+      output.rows = 9;
+      output.emit("resize");
+      await until(() => calls.length === 2);
+      expect(calls[1]).toBe("2:44x9");
+
+      // Another viewer made the pane bigger; typing here takes it back.
+      writeFileSync(join(dir, "list.json"), withTab(100, 40));
+      await Bun.sleep(150);
+      expect(calls).toHaveLength(2);
+      input.write("a");
+      await until(() => calls.length === 3);
+      expect(calls[2]).toBe("2:44x9");
+
+      input.end();
+      input.resume();
+      expect(await done).toBe(0);
     });
 
     it("stops when the viewer disconnects", async () => {
