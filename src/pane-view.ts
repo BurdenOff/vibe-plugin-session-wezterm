@@ -17,6 +17,7 @@
 /** One `wezterm cli list --format json` entry, reduced to what is used. */
 export interface PaneListEntry {
   pane_id: number;
+  tab_id?: number;
   cursor_x: number;
   cursor_y: number;
   cursor_visibility?: string;
@@ -30,6 +31,8 @@ export interface PaneSnapshot {
   history: string[];
   rows: number;
   cols: number;
+  /** The tab that holds the pane (needed to resize it). */
+  tabId?: number;
   cursorX: number;
   cursorY: number;
   cursorVisible: boolean;
@@ -100,6 +103,7 @@ export function buildSnapshot(text: string, pane: PaneListEntry): PaneSnapshot {
     history,
     rows,
     cols,
+    ...(typeof pane.tab_id === "number" ? { tabId: pane.tab_id } : {}),
     cursorX: Math.max(0, Math.floor(pane.cursor_x)),
     cursorY: Math.min(rows - 1, Math.max(0, Math.floor(pane.cursor_y))),
     cursorVisible: (pane.cursor_visibility ?? "Visible") !== "Hidden",

@@ -18,6 +18,8 @@ import {
   startPaneServer,
 } from "../src/pane-server.js";
 import type { PaneServerHandle } from "../src/pane-server.js";
+import type { ResizeResult } from "../src/pane-resize.js";
+import type { ViewSize } from "../src/pane-view.js";
 
 const FAKE_WEZTERM = `#!/bin/sh
 d="$FAKE_WEZ_DIR"
@@ -45,11 +47,19 @@ describe("BOFF-33846: terminal page and helpers", () => {
     expect(html).toContain('"/ws", ["tty"]');
     expect(html).toContain("vt-terminal-appearance");
     expect(html).toContain("Ctrl+Shift+C copies");
-    // Ctrl+Shift+V must preventDefault so the browser does not paste twice;
-    // plain Ctrl+V returns false without preventDefault so ^V is suppressed
-    // and the single native paste event handles it.
-    expect(html).toContain("event.preventDefault();");
-    expect(html).toContain('key === "v"');
+    // Ctrl+V and Ctrl+Shift+V return false without preventDefault: no
+    // literal ^V, and the browser's single native paste event pastes once.
+    // Reading the clipboard in the handler pasted twice, or never inside an
+    // iframe without clipboard-read permission.
+    const handler = html.slice(
+      html.indexOf("attachCustomKeyEventHandler"),
+      html.indexOf('window.addEventListener("resize"'),
+    );
+    expect(handler).toContain(
+      'if (event.ctrlKey && !event.altKey && key === "v") return false;',
+    );
+    expect(handler).not.toContain("readText");
+    expect(handler).not.toContain("preventDefault");
     // Inline assets cannot close their own element.
     expect(html).toContain("a{}<\\/style>");
     expect(html).toContain("var x = '<\\/script>';");
@@ -181,7 +191,15 @@ describe.skipIf(process.platform === "win32")("BOFF-33846: pane server", () => {
     else process.env.FAKE_WEZ_DIR = origDir;
   });
 
-  function setup(credential?: string) {
+  function setup(
+    credential?: string,
+    resize?: (
+      t: unknown,
+      tabId: number,
+      size: ViewSize,
+    ) => Promise<ResizeResult>,
+    tabId?: number,
+  ) {
     const dir = mkdtempSync(join(tmpdir(), "fake-wez-srv-"));
     dirs.push(dir);
     const bin = join(dir, "wezterm");
@@ -190,7 +208,13 @@ describe.skipIf(process.platform === "win32")("BOFF-33846: pane server", () => {
     process.env.FAKE_WEZ_DIR = dir;
     const list = (id: number) =>
       JSON.stringify([
-        { pane_id: id, cursor_x: 2, cursor_y: 2, size: { rows: 4, cols: 30 } },
+        {
+          pane_id: id,
+          ...(tabId === undefined ? {} : { tab_id: tabId }),
+          cursor_x: 2,
+          cursor_y: 2,
+          size: { rows: 4, cols: 30 },
+        },
       ]);
     writeFileSync(join(dir, "list.json"), list(5));
     writeFileSync(
@@ -199,7 +223,7 @@ describe.skipIf(process.platform === "win32")("BOFF-33846: pane server", () => {
     );
     const server = startPaneServer(
       { paneId: 5, wezterm: bin, host: "127.0.0.1", port: 0, credential },
-      { assets: ASSETS },
+      resize ? { assets: ASSETS, resize } : { assets: ASSETS },
     );
     servers.push(server);
     return { dir, server, list, base: `127.0.0.1:${server.port}` };
@@ -264,6 +288,56 @@ describe.skipIf(process.platform === "win32")("BOFF-33846: pane server", () => {
     await until(() => a.closed !== null && b.closed !== null);
     expect(a.output).toContain("This VibeControls session has ended");
     expect(a.closed).toEqual({ code: 1000, reason: "pane-ended" });
+  }, 20_000);
+
+  it("resizes the pane to the viewer that connected, resized or typed last", async () => {
+    const calls: Array<{ tabId: number; size: ViewSize }> = [];
+    let paneDir = "";
+    // Like wezterm-mux-server: the pane takes the size asked for.
+    const resize = (_t: unknown, tabId: number, size: ViewSize) => {
+      calls.push({ tabId, size });
+      writeFileSync(
+        join(paneDir, "list.json"),
+        JSON.stringify([
+          {
+            pane_id: 5,
+            tab_id: tabId,
+            cursor_x: 0,
+            cursor_y: 0,
+            size: { rows: size.rows, cols: size.cols },
+          },
+        ]),
+      );
+      return Promise.resolve<ResizeResult>({ ok: true });
+    };
+    const { base, dir } = setup(undefined, resize, 9);
+    paneDir = dir;
+    const sizes = () => calls.map((c) => `${c.size.cols}x${c.size.rows}`);
+
+    // Same size as the pane (30x4): nothing to do.
+    const a = new Viewer(`ws://${base}/ws`);
+    await a.opened;
+    await until(() => a.output.includes("$ echo hi"));
+    expect(calls).toEqual([]);
+
+    // A second, smaller viewer connects: the pane follows it.
+    const b = new Viewer(`ws://${base}/ws`, { columns: 20, rows: 3 });
+    await b.opened;
+    await until(() => calls.length === 1);
+    expect(calls[0]).toEqual({ tabId: 9, size: { cols: 20, rows: 3 } });
+
+    // The first viewer types: the pane takes its size back.
+    a.send("0", "x");
+    await until(() => sizes().includes("30x4"));
+
+    // The second viewer's window grows.
+    b.send("1", JSON.stringify({ columns: 50, rows: 12 }));
+    await until(() => sizes().at(-1) === "50x12");
+
+    // It leaves: the remaining viewer decides again.
+    b.ws.close();
+    await until(() => sizes().at(-1) === "30x4" && calls.length >= 4);
+    a.ws.close();
   }, 20_000);
 
   it("stops with 1 and says what to do when the mux server does not answer", async () => {

@@ -18,6 +18,8 @@ import { createRequire } from "node:module";
 
 import { readPane, sendToPane } from "./pane-cli.js";
 import type { PaneTarget } from "./pane-cli.js";
+import { PaneSizer } from "./pane-resize.js";
+import type { ResizeResult } from "./pane-resize.js";
 import { PaneRenderer } from "./pane-view.js";
 import type { PaneSnapshot, ViewSize } from "./pane-view.js";
 
@@ -49,6 +51,8 @@ interface Viewer {
   view: ViewSize | null;
   /** True until the viewer got its first frame (with scrollback). */
   fresh: boolean;
+  /** When the viewer last connected, resized or typed (higher is newer). */
+  activeAt: number;
 }
 
 interface SocketData {
@@ -148,11 +152,12 @@ export function renderTerminalPage(assets: {
   });
   term.onResize(sendSize);
   // Ctrl+Shift+C copies; Ctrl+C with a selection copies instead of
-  // interrupting. Ctrl+Shift+V calls preventDefault before reading the
-  // clipboard so the browser does not also fire a native paste event (which
-  // pasted twice). Ctrl+V returns false without preventDefault so xterm does
-  // not send a literal ^V and the browser's single native paste event handles
-  // it (even inside iframes without clipboard-read permission).
+  // interrupting. Ctrl+V and Ctrl+Shift+V return false WITHOUT
+  // preventDefault: xterm then sends no literal ^V and the browser fires its
+  // one native paste event, which xterm turns into a single paste. Reading
+  // the clipboard here instead pasted twice (with the native event) or not
+  // at all (preventDefault plus navigator.clipboard.readText, which an
+  // embedded iframe without clipboard-read permission may not call).
   term.attachCustomKeyEventHandler(function (event) {
     if (event.type !== "keydown") return true;
     var key = event.key.toLowerCase();
@@ -162,13 +167,7 @@ export function renderTerminalPage(assets: {
       term.clearSelection();
       return false;
     }
-    if (event.ctrlKey && !event.altKey && key === "v") {
-      if (event.shiftKey && navigator.clipboard && navigator.clipboard.readText) {
-        event.preventDefault();
-        navigator.clipboard.readText().then(function (text) { if (text) term.paste(text); }).catch(function () {});
-      }
-      return false;
-    }
+    if (event.ctrlKey && !event.altKey && key === "v") return false;
     return true;
   });
   window.addEventListener("resize", refit);
@@ -249,7 +248,14 @@ export interface PaneServerHandle {
 /** Start the server. Throws when the host is a wildcard address. */
 export function startPaneServer(
   opts: PaneServerOptions,
-  deps: { assets?: { css: string; scripts: string[] } } = {},
+  deps: {
+    assets?: { css: string; scripts: string[] };
+    resize?: (
+      target: PaneTarget,
+      tabId: number,
+      size: ViewSize,
+    ) => Promise<ResizeResult>;
+  } = {},
 ): PaneServerHandle {
   const host = opts.host.trim();
   if (WILDCARD_HOSTS.has(host)) {
@@ -261,7 +267,16 @@ export function startPaneServer(
   const viewers = new Map<number, Viewer>();
   const sockets = new Map<number, Bun.ServerWebSocket<SocketData>>();
   let nextId = 1;
+  let activity = 0;
   let stopped = false;
+  // The pane follows the viewer that was active last (BOFF-33846).
+  const sizer = new PaneSizer(opts, deps.resize, (reason) => {
+    process.stderr.write(`${reason}\n`);
+  });
+  const follow = (viewer: Viewer) => {
+    viewer.activeAt = ++activity;
+    if (viewer.view) sizer.want(viewer.view);
+  };
   let finish: (code: number) => void = () => undefined;
   const done = new Promise<number>((resolve) => {
     finish = resolve;
@@ -343,6 +358,7 @@ export function startPaneServer(
           renderer: new PaneRenderer(),
           view: null,
           fresh: true,
+          activeAt: 0,
         });
         ws.sendBinary(
           new TextEncoder().encode(`${SET_WINDOW_TITLE}VibeControls session`),
@@ -358,17 +374,20 @@ export function startPaneServer(
         if (viewer.view === null) {
           // First message: ttyd's JSON hello with the viewer's size.
           viewer.view = parseSize(text) ?? { cols: 80, rows: 24 };
+          follow(viewer);
           wakeUp();
           return;
         }
         const type = text.charAt(0);
         if (type === INPUT) {
+          if (viewer.activeAt !== activity) follow(viewer);
           pending.push(new TextEncoder().encode(text.slice(1)));
           void flushInput();
         } else if (type === RESIZE) {
           const size = parseSize(text.slice(1));
           if (size) {
             viewer.view = size;
+            follow(viewer);
             wakeUp();
           }
         }
@@ -376,6 +395,12 @@ export function startPaneServer(
       close(ws) {
         sockets.delete(ws.data.id);
         viewers.delete(ws.data.id);
+        // Hand the size to the viewer that was active most recently.
+        let latest: Viewer | null = null;
+        for (const v of viewers.values()) {
+          if (v.view && (!latest || v.activeAt > latest.activeAt)) latest = v;
+        }
+        if (latest?.view) sizer.want(latest.view);
       },
     },
   });
@@ -433,6 +458,11 @@ export function startPaneServer(
         } else {
           failures = 0;
           screenRows = snap.rows;
+          void sizer
+            .sync({ tabId: snap.tabId, cols: snap.cols, rows: snap.rows })
+            .then((resized) => {
+              if (resized) wakeUp();
+            });
           let wrote = false;
           for (const [id, viewer] of viewers) {
             if (!viewer.view) continue;
