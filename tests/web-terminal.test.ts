@@ -276,4 +276,65 @@ describe("BOFF-33846: commands and keys reach the pane as keystrokes", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+  it("tries the next port when another profile took the chosen one, and explains other failures plainly (BOFF-35861)", async () => {
+    const origServer = process.env.VIBE_WEZTERM_TERMINAL_SERVER;
+    process.env.VIBE_WEZTERM_TERMINAL_SERVER = "builtin";
+    const spawned: string[][] = [];
+    // First start: the server exits because its port was taken in the
+    // meantime (another profile won the race). Second start: it runs.
+    let outcomes: Array<"in-use" | "ok" | "crash"> = ["in-use", "ok"];
+    Bun.spawn = ((cmd: string[]) => {
+      spawned.push(cmd);
+      const outcome = outcomes.shift() ?? "ok";
+      if (outcome === "ok") {
+        return {
+          pid: process.pid,
+          exitCode: null,
+          stderr: undefined,
+        } as unknown as ReturnType<typeof Bun.spawn>;
+      }
+      const text =
+        outcome === "in-use"
+          ? "error: port in use"
+          : '187 | <div id="copied" hidden>Copied</div>\nerror: pane 42 is gone\n    at main (attach.js:1:1)\n';
+      return {
+        pid: 2 ** 22 + 12345,
+        exitCode: outcome === "in-use" ? 3 : 1,
+        stderr: new Response(text).body,
+      } as unknown as ReturnType<typeof Bun.spawn>;
+    }) as typeof Bun.spawn;
+
+    const { provider, internal } = setupProvider();
+    try {
+      await provider.create({ id: "sess0002", name: "web", shell: "/bin/sh" });
+      const info = await provider.startTerminal("sess0002");
+      expect(spawned).toHaveLength(2);
+      const portOf = (cmd: string[]) => Number(cmd[cmd.indexOf("--port") + 1]);
+      const first = portOf(spawned[0] ?? []);
+      const second = portOf(spawned[1] ?? []);
+      expect(second).not.toBe(first);
+      expect(info.port).toBe(second);
+      internal.ttydPids.clear();
+
+      // Any other failure is reported once, in plain words, without the
+      // bundled source Bun prints around an uncaught error.
+      outcomes = ["crash"];
+      spawned.length = 0;
+      (
+        internal as unknown as { ttydPorts: Map<string, number> }
+      ).ttydPorts.clear();
+      const err = await provider.startTerminal("sess0002").then(
+        () => null,
+        (e: unknown) => e as Error,
+      );
+      expect(spawned).toHaveLength(1);
+      expect(err?.message).toContain("error: pane 42 is gone");
+      expect(err?.message).not.toContain("<div");
+    } finally {
+      if (origServer === undefined)
+        delete process.env.VIBE_WEZTERM_TERMINAL_SERVER;
+      else process.env.VIBE_WEZTERM_TERMINAL_SERVER = origServer;
+      internal.ttydPids.clear();
+    }
+  }, 30_000);
 });

@@ -32,7 +32,6 @@ import {
 import { createLifecycleHooks } from "@vibecontrols/plugin-sdk/lifecycle";
 import { TypedStore } from "@vibecontrols/plugin-sdk/storage";
 import {
-  findAvailablePort,
   gracefulKill,
   isProcessAlive,
   sleep,
@@ -53,6 +52,13 @@ import {
   type MuxOwnerRecord,
 } from "./mux-owner.js";
 import { commandInput, encodeKeys } from "./keys.js";
+import {
+  TERMINAL_START_ATTEMPTS,
+  exitedForPortInUse,
+  isTerminalPortFree,
+  pickTerminalPort,
+  terminalStartReason,
+} from "./terminal-port.js";
 import {
   TTYD_WINDOWS_VERSION,
   installTtydWindows,
@@ -1483,25 +1489,6 @@ export class WeztermSessionProvider implements SessionProvider {
       return existing;
     }
 
-    // Find an available port, scanning ABOVE the highest port we've already
-    // handed out. `findAvailablePort` only OS-probes free ports — during the
-    // window between assigning a port and ttyd actually binding it (the sleep
-    // below), a concurrent/back-to-back start would otherwise re-pick the same
-    // not-yet-bound port and one ttyd would die on bind. Excluding in-flight
-    // ports makes per-session ports collision-free.
-    const inUsePorts = [...this.ttydPorts.values()];
-    const scanStart = inUsePorts.length
-      ? Math.max(TTYD_BASE_PORT, Math.max(...inUsePorts) + 1)
-      : TTYD_BASE_PORT;
-    const assignedPort =
-      port ?? (await findAvailablePort(scanStart, TTYD_PORT_RANGE));
-
-    this.log.info("Starting ttyd terminal", {
-      sessionId,
-      paneId,
-      port: assignedPort,
-    });
-
     // Spawn ttyd process.
     // wezterm has no `tmux attach` equivalent, so ttyd runs the plugin's
     // attach bridge (src/attach.ts), which draws the session's pane and types
@@ -1568,95 +1555,63 @@ export class WeztermSessionProvider implements SessionProvider {
       }
     }
 
-    // Windows: the attach bridge serves the browser itself (pane-server.ts),
-    // because ttyd's Windows builds crash or drop viewers. Elsewhere ttyd
-    // serves the browser and runs the bridge per connection.
-    const paneServer =
-      attach && usePaneServer()
-        ? [
-            ...attach,
-            "--serve",
-            "--host",
-            TTYD_HOST,
-            "--port",
-            String(assignedPort),
-          ]
-        : null;
-    const ttydCmd = paneServer
-      ? (attach?.[0] ?? "bun")
-      : await ensureTtydBinary(this.log);
-    let child: ReturnType<typeof Bun.spawn>;
-    try {
-      child = Bun.spawn(
-        paneServer ?? buildTtydArgs(ttydCmd, assignedPort, attach ?? [shell]),
-        {
-          stdout: "ignore",
-          // Pipe stderr so a ttyd that exits on launch (port already bound,
-          // missing mux target, bad binary) is DIAGNOSABLE instead of being
-          // stored with a soon-dead PID that only surfaces downstream as the
-          // opaque "Terminal not running for this session". Drained (capped)
-          // below so the pipe never blocks a long-lived ttyd.
-          stderr: "pipe",
-          stdin: "ignore",
-          cwd,
-          env: ttydEnv as Record<string, string>,
-        },
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (/ENOENT|no such file|not found|uv_spawn/i.test(message)) {
+    // Ports already handed out by this profile (a server may not have bound
+    // its port yet) plus ports that failed during this start are skipped;
+    // everything else is checked machine-wide, so another agent profile's
+    // terminals are never picked (BOFF-35861).
+    const tried = new Set<number>();
+    let launched: { child: ReturnType<typeof Bun.spawn>; port: number } | null =
+      null;
+    for (let attempt = 1; !launched; attempt++) {
+      const assignedPort =
+        port ??
+        (await pickTerminalPort({
+          start: TTYD_BASE_PORT,
+          range: TTYD_PORT_RANGE,
+          exclude: new Set([...this.ttydPorts.values(), ...tried]),
+          isFree: (candidate) => isTerminalPortFree(TTYD_HOST, candidate),
+        }));
+      tried.add(assignedPort);
+      this.log.info("Starting ttyd terminal", {
+        sessionId,
+        paneId,
+        port: assignedPort,
+        attempt,
+      });
+      const result = await this.launchTerminalServer({
+        sessionId,
+        port: assignedPort,
+        attach,
+        shell,
+        cwd,
+        env: ttydEnv,
+      });
+      if (result.ok) {
+        launched = { child: result.child, port: assignedPort };
+        break;
+      }
+      const retry =
+        result.portInUse &&
+        port === undefined &&
+        attempt < TERMINAL_START_ATTEMPTS;
+      this.log.warn("terminal server did not start", {
+        sessionId,
+        port: assignedPort,
+        attempt,
+        reason: result.reason,
+        retry,
+      });
+      if (!retry) {
         throw new Error(
-          paneServer
-            ? `The terminal server could not be started with "${ttydCmd}". Reinstall the agent (it needs Bun), then run \`vibe restart\`. Cause: ${message}`
-            : `ttyd binary could not be spawned at "${ttydCmd}". ${ttydManualInstallCommand()}. Cause: ${message}`,
-          { cause: err },
+          result.portInUse
+            ? `The terminal could not start: port ${assignedPort} is already in use by another program or agent profile on this machine. Try again; if it keeps failing, close terminals you no longer need or run \`vibe restart\`.`
+            : `The terminal could not start (${result.serverName} exited with code ${result.exitCode ?? "unknown"} on port ${assignedPort}): ${result.reason}`,
         );
       }
-      throw err;
     }
-
+    const { child, port: assignedPort } = launched;
     if (!child.pid) {
       throw new Error("Failed to start ttyd — no PID returned");
-    }
-
-    let ttydStderr = "";
-    const stderrStream = child.stderr as ReadableStream<Uint8Array> | undefined;
-    if (stderrStream && typeof stderrStream.getReader === "function") {
-      void (async () => {
-        try {
-          const reader = stderrStream.getReader();
-          const dec = new TextDecoder();
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (ttydStderr.length < 4096)
-              ttydStderr += dec.decode(value, { stream: true });
-          }
-        } catch {
-          // stream closed/cancelled — nothing to capture
-        }
-      })();
-    }
-
-    // Give ttyd a moment to bind the port, then confirm it actually survived.
-    await sleep(500);
-    if (child.exitCode !== null || !isProcessAlive(child.pid)) {
-      const detail = ttydStderr.trim().slice(0, 300) || "no stderr captured";
-      this.log.error("ttyd exited immediately after launch", {
-        sessionId,
-        port: assignedPort,
-        exitCode: child.exitCode,
-        stderr: detail,
-      });
-      throw new Error(
-        `${paneServer ? "The terminal server" : "ttyd"} exited immediately (code ${child.exitCode ?? "unknown"}) on port ${assignedPort}: ${detail}`,
-      );
-    }
-    if (paneServer && !(await waitForTerminalServer(assignedPort))) {
-      this.log.warn("terminal server is slow to answer; continuing", {
-        sessionId,
-        port: assignedPort,
-      });
     }
 
     // Store references
@@ -1686,6 +1641,120 @@ export class WeztermSessionProvider implements SessionProvider {
     });
 
     return terminalInfo;
+  }
+
+  /**
+   * Start one terminal server on `port` and check that it came up. A server
+   * that exits at once is reported with a plain reason, and whether it failed
+   * because the port was taken, so the caller can try another port. A server
+   * that did not come up is never left running (BOFF-35861).
+   */
+  private async launchTerminalServer(opts: {
+    sessionId: string;
+    port: number;
+    attach: string[] | null;
+    shell: string;
+    cwd: string;
+    env: Record<string, string | undefined>;
+  }): Promise<
+    | { ok: true; child: ReturnType<typeof Bun.spawn> }
+    | {
+        ok: false;
+        portInUse: boolean;
+        exitCode: number | null;
+        reason: string;
+        serverName: string;
+      }
+  > {
+    const { attach, port } = opts;
+    // Windows: the attach bridge serves the browser itself (pane-server.ts),
+    // because ttyd's Windows builds crash or drop viewers. Elsewhere ttyd
+    // serves the browser and runs the bridge per connection.
+    const paneServer =
+      attach && usePaneServer()
+        ? [...attach, "--serve", "--host", TTYD_HOST, "--port", String(port)]
+        : null;
+    const serverName = paneServer ? "the terminal server" : "ttyd";
+    const ttydCmd = paneServer
+      ? (attach?.[0] ?? "bun")
+      : await ensureTtydBinary(this.log);
+    let child: ReturnType<typeof Bun.spawn>;
+    try {
+      child = Bun.spawn(
+        paneServer ?? buildTtydArgs(ttydCmd, port, attach ?? [opts.shell]),
+        {
+          stdout: "ignore",
+          // Pipe stderr so a server that exits on launch (port already bound,
+          // missing mux target, bad binary) is DIAGNOSABLE instead of being
+          // stored with a soon-dead PID that only surfaces downstream as the
+          // opaque "Terminal not running for this session". Drained (capped)
+          // below so the pipe never blocks a long-lived server.
+          stderr: "pipe",
+          stdin: "ignore",
+          cwd: opts.cwd,
+          env: opts.env as Record<string, string>,
+        },
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/ENOENT|no such file|not found|uv_spawn/i.test(message)) {
+        throw new Error(
+          paneServer
+            ? `The terminal server could not be started with "${ttydCmd}". Reinstall the agent (it needs Bun), then run \`vibe restart\`. Cause: ${message}`
+            : `ttyd binary could not be spawned at "${ttydCmd}". ${ttydManualInstallCommand()}. Cause: ${message}`,
+          { cause: err },
+        );
+      }
+      throw err;
+    }
+
+    let stderrText = "";
+    let stderrDone: Promise<void> = Promise.resolve();
+    const stderrStream = child.stderr as ReadableStream<Uint8Array> | undefined;
+    if (stderrStream && typeof stderrStream.getReader === "function") {
+      stderrDone = (async () => {
+        try {
+          const reader = stderrStream.getReader();
+          const dec = new TextDecoder();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (stderrText.length < 8192)
+              stderrText += dec.decode(value, { stream: true });
+          }
+        } catch {
+          // stream closed/cancelled — nothing to capture
+        }
+      })();
+    }
+
+    // Give the server a moment to bind the port, then confirm it survived.
+    await sleep(500);
+    if (!child.pid || child.exitCode !== null || !isProcessAlive(child.pid)) {
+      // Let the stderr of a process that already exited arrive in full.
+      await Promise.race([stderrDone, sleep(200)]);
+      const exitCode = child.exitCode;
+      this.log.error("ttyd exited immediately after launch", {
+        sessionId: opts.sessionId,
+        port,
+        exitCode,
+        stderr: terminalStartReason(stderrText),
+      });
+      return {
+        ok: false,
+        portInUse: exitedForPortInUse(exitCode, stderrText),
+        exitCode,
+        reason: terminalStartReason(stderrText),
+        serverName,
+      };
+    }
+    if (paneServer && !(await waitForTerminalServer(port))) {
+      this.log.warn("terminal server is slow to answer; continuing", {
+        sessionId: opts.sessionId,
+        port,
+      });
+    }
+    return { ok: true, child };
   }
 
   async stopTerminal(sessionId: string): Promise<void> {

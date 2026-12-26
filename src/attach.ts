@@ -21,6 +21,7 @@ import type { PaneTarget } from "./pane-cli.js";
 import { PaneSizer } from "./pane-resize.js";
 import type { ResizeResult } from "./pane-resize.js";
 import { startPaneServer } from "./pane-server.js";
+import { PORT_IN_USE_EXIT_CODE } from "./terminal-port.js";
 import { PaneRenderer } from "./pane-view.js";
 import type { ViewSize } from "./pane-view.js";
 
@@ -214,6 +215,29 @@ export async function runAttach(
   return 0;
 }
 
+/**
+ * The message and exit code for a terminal server that could not start
+ * listening. A taken port gets its own exit code, so the plugin tries the next
+ * port instead of failing the terminal (BOFF-35861).
+ */
+export function describeServeFailure(
+  err: unknown,
+  port: number,
+): { message: string; exitCode: number } {
+  const text = err instanceof Error ? err.message : String(err);
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? String((err as { code: unknown }).code)
+      : "";
+  if (code === "EADDRINUSE" || /in use|EADDRINUSE/i.test(text)) {
+    return {
+      message: `error: port ${port} is already in use on this machine`,
+      exitCode: PORT_IN_USE_EXIT_CODE,
+    };
+  }
+  return { message: `error: ${text.split(/\r?\n/)[0]}`, exitCode: 1 };
+}
+
 if (import.meta.main) {
   let options: AttachOptions;
   try {
@@ -224,15 +248,26 @@ if (import.meta.main) {
     );
     process.exit(2);
   }
-  const run = options.serve
-    ? startPaneServer({
+  let run: Promise<number>;
+  if (options.serve) {
+    try {
+      run = startPaneServer({
         paneId: options.paneId,
         wezterm: options.wezterm,
         host: options.serve.host,
         port: options.serve.port,
         credential: process.env.VIBE_TTYD_CREDENTIAL || undefined,
-      }).done
-    : runAttach(options);
+      }).done;
+    } catch (err) {
+      // A plain line for the plugin, which shows it to the person, instead of
+      // Bun's uncaught-error dump with bundled page source (BOFF-35861).
+      const failure = describeServeFailure(err, options.serve.port);
+      process.stderr.write(`${failure.message}\n`);
+      process.exit(failure.exitCode);
+    }
+  } else {
+    run = runAttach(options);
+  }
   run.then(
     (code) => process.exit(code),
     (err: unknown) => {

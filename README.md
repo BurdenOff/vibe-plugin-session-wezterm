@@ -30,7 +30,7 @@ npm install -g @vibecontrols/vibe-plugin-session-wezterm
 - **Session Lifecycle** -- Full lifecycle management with health checks
 - **Command Execution** -- Run commands in existing WezTerm sessions (on Windows they end with the carriage return cmd.exe and PowerShell need)
 - **Terminal Capture** -- Capture terminal output from running sessions
-- **Port Management** -- Automatic free port allocation for ttyd instances
+- **Port Management** -- Each web terminal gets its own port from 7881 up. A port counts as free only when nothing on the machine listens on it, so several agent profiles (`vibe start --profile`) can open terminals side by side; if another profile takes the chosen port in the same moment, the next free one is used. A terminal that cannot start says why in plain words (for example "port 7881 is already in use")
 
 ## Provider Interface
 
