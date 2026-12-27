@@ -209,13 +209,17 @@ describe("BOFF-25788: create() on Windows applies variables inside the pane", ()
       { VC_IO_VPLAIN: "plain", VC_IO_OVR: SECRET },
     );
     const spawn = calls.find((c) => c.cmd.includes("spawn"))!;
-    expect(spawn.cmd.slice(spawn.cmd.indexOf("--"))).toEqual([
+    expect(spawn.cmd.slice(spawn.cmd.lastIndexOf("--"))).toEqual([
       "--",
       "cmd.exe",
       "/v:off",
       "/k",
       expect.stringContaining("env.cmd"),
     ]);
+    // Started through the Ctrl+C wrapper (BOFF-35971).
+    expect(spawn.cmd.slice(spawn.cmd.indexOf("--") + 2).join(" ")).toMatch(
+      /console-wrap\.(ts|js) -- cmd\.exe/,
+    );
     expect(spawn.env).toBeUndefined();
     for (const c of calls) expect(c.cmd.join(" ")).not.toContain(SECRET);
     expect(envFileBody).toContain("@set VC_IO_VPLAIN=plain");
@@ -230,7 +234,7 @@ describe("BOFF-25788: create() on Windows applies variables inside the pane", ()
       VC_IO_VPLAIN: SECRET,
     });
     const spawn = calls.find((c) => c.cmd.includes("spawn"))!;
-    expect(spawn.cmd.slice(spawn.cmd.indexOf("--"))).toEqual([
+    expect(spawn.cmd.slice(spawn.cmd.lastIndexOf("--"))).toEqual([
       "--",
       "C:\\tools\\nu.exe",
     ]);
