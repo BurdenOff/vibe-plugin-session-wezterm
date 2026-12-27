@@ -1109,6 +1109,8 @@ export class WeztermSessionProvider implements SessionProvider {
             metadata: {
               ...adopted.metadata,
               environmentApplied: false,
+              environmentNotAppliedCode: "ATTACHED_SESSION",
+              environmentNotAppliedVariables: Object.keys(sanitizedEnv),
               environmentNotAppliedReason:
                 "The session attached to a WezTerm workspace that was already running, so the vibe's environment variables did not reach its shell. Start a new session to get them.",
             },
@@ -1330,6 +1332,15 @@ export class WeztermSessionProvider implements SessionProvider {
           ? {
               environmentApplied: false,
               environmentNotAppliedReason: windowsEnv.reason,
+              // Stable code, shell and variable names (never values) so the
+              // app can show the reason in the user's language.
+              ...(windowsEnv.code
+                ? { environmentNotAppliedCode: windowsEnv.code }
+                : {}),
+              ...(windowsEnv.shellName
+                ? { environmentNotAppliedShell: windowsEnv.shellName }
+                : {}),
+              environmentNotAppliedVariables: windowsEnv.notApplied,
             }
           : {}),
       },

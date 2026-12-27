@@ -77,6 +77,8 @@ describe("BOFF-25788: prepareWindowsEnvLaunch", () => {
     expect(launch.reason).toContain("MULTI");
     expect(launch.reason).toContain("PowerShell");
     expect(launch.reason).not.toContain("a\nb");
+    expect(launch.code).toBe("UNSUPPORTED_VALUES");
+    expect(launch.shellName).toBe("cmd.exe");
     launch.cleanup();
     expect(existsSync(dirname(file!))).toBe(false);
   });
@@ -101,6 +103,7 @@ describe("BOFF-25788: prepareWindowsEnvLaunch", () => {
     expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(env);
     expect(launch.notApplied).toEqual([]);
     expect(launch.reason).toBeUndefined();
+    expect(launch.code).toBeUndefined();
   });
 
   it("other shells: nothing written, every key reported with the next step", () => {
@@ -113,6 +116,8 @@ describe("BOFF-25788: prepareWindowsEnvLaunch", () => {
     expect(launch.reason).toContain("nu");
     expect(launch.reason).toContain("cmd.exe or PowerShell");
     expect(launch.reason).not.toContain(SECRET);
+    expect(launch.code).toBe("UNSUPPORTED_SHELL");
+    expect(launch.shellName).toBe("nu");
     launch.cleanup();
     launch.scheduleFallbackCleanup(1);
   });
@@ -242,6 +247,11 @@ describe("BOFF-25788: create() on Windows applies variables inside the pane", ()
     expect(String(info.metadata?.environmentNotAppliedReason)).toContain(
       "cmd.exe or PowerShell",
     );
+    expect(info.metadata?.environmentNotAppliedCode).toBe("UNSUPPORTED_SHELL");
+    expect(info.metadata?.environmentNotAppliedShell).toBe("nu");
+    expect(info.metadata?.environmentNotAppliedVariables).toEqual([
+      "VC_IO_VPLAIN",
+    ]);
     expect(JSON.stringify(info)).not.toContain(SECRET);
   });
 });
