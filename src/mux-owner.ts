@@ -287,3 +287,16 @@ export async function releaseOwnedMuxServer(
   if (stopped) await deps.store?.delete();
   return stopped;
 }
+
+/**
+ * The arguments of a `wezterm cli` call that never starts a server. Without
+ * `--no-auto-start`, `wezterm cli list` starts a wezterm-mux-server by itself
+ * when none runs; the plugin then took that server for one the user had
+ * started, never recorded it as its own, and `vibe stop` and `vibe uninstall`
+ * left it running with its cmd.exe window. Two agent profiles that came up
+ * together also started two servers that way (BOFF-35909). Options of
+ * `wezterm` itself (`--config`) go before the result.
+ */
+export function weztermCliArgs(args: readonly string[]): string[] {
+  return ["cli", "--no-auto-start", ...args];
+}
