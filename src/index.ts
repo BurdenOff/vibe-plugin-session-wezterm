@@ -930,22 +930,24 @@ export class WeztermSessionProvider implements SessionProvider {
   }
 
   /**
-   * Graceful shutdown: stop all ttyd terminals.
-   * When reason is 'reload', preserve sessions and ttyd processes for re-adoption.
+   * Stop hook of the plugin, for every reason the agent gives (BOFF-35909):
+   * `stop` (`vibe stop`), `shutdown` (`vibe kill`, uninstall), `reload`
+   * (plugin reload or update, `vibe restart`, `vibe update`) or none.
+   *
+   * Every reason takes the same path, and none of them ends a session:
+   * it stops the ttyd terminal servers this provider started, and the
+   * wezterm-mux-server only when this plugin started it and no pane besides
+   * its own startup pane is left. A server the user started, or one that
+   * still holds a session's pane, keeps running. The plugin has always ended
+   * its ttyd servers on a reload as well (the lifecycle hook never passed the
+   * reason on); a session's web terminal is opened again on request after
+   * the reload. Keeping them for re-adoption would change the reload path
+   * and is left for a change of its own.
    */
-  async shutdown(context?: { reason: "reload" | "shutdown" }): Promise<void> {
-    if (context?.reason === "reload") {
-      this.log.info(
-        "Hot-reload: preserving wezterm sessions and ttyd processes",
-      );
-      await this.persistTerminals();
-      this.ttydPids.clear();
-      this.ttydPorts.clear();
-      this.sessionEnvs.clear();
-      return;
-    }
-
-    this.log.info("WeztermSessionProvider shutting down — stopping terminals");
+  async shutdown(context?: { reason?: string }): Promise<void> {
+    this.log.info(
+      `WeztermSessionProvider shutting down (${context?.reason ?? "no reason given"}) — stopping terminals`,
+    );
     const stopPromises: Promise<void>[] = [];
     for (const [sessionId] of this.ttydPids) {
       stopPromises.push(this.stopTerminal(sessionId));
@@ -982,8 +984,8 @@ export class WeztermSessionProvider implements SessionProvider {
    * wezterm `vibe-*` workspace this plugin spawned, then clears the plugin's
    * persisted storage namespace (both the sessions and terminals keys).
    *
-   * Unlike `shutdown({ reason: "reload" })` this NEVER preserves processes —
-   * a nuke is a complete teardown, not a hot reload. Best-effort throughout:
+   * Unlike `shutdown()` this also ends the panes of the plugin's sessions —
+   * a nuke is a complete teardown. Best-effort throughout:
    * a failure reaping one resource must not abort reaping the rest.
    *
    * @returns the human-readable labels of what was reaped.
@@ -3260,6 +3262,16 @@ function createPrereqsRoutes() {
 }
 
 /**
+ * The agent's stop context (`{ reason }`) from the argument of the stop
+ * hook, or undefined when it carries no reason.
+ */
+export function stopContextOf(arg: unknown): { reason: string } | undefined {
+  if (typeof arg !== "object" || arg === null) return undefined;
+  const reason = (arg as { reason?: unknown }).reason;
+  return typeof reason === "string" ? { reason } : undefined;
+}
+
+/**
  * Plugin contract V2 factory. Builds a fresh VibePlugin (with its own
  * lifecycle/telemetry instances) per call. The `provider` module-level
  * binding is reused because wezterm-mux-server is a global OS resource.
@@ -3287,8 +3299,12 @@ export const createPlugin: VibePluginFactory = (
         { provider: "wezterm" },
       );
     },
-    onShutdown: async () => {
-      await provider.shutdown({ reason: "shutdown" });
+    // The agent's reason is passed on for the log; the stop path is the
+    // same for each reason (see WeztermSessionProvider.shutdown). The SDK
+    // this plugin builds with declares the argument as HostServices, but the
+    // agent passes its stop context, so the reason is read defensively.
+    onShutdown: async (context: unknown) => {
+      await provider.shutdown(stopContextOf(context));
     },
     // `vibe nuke` runs this while the daemon is still up, so the provider
     // singleton + its in-memory ttyd PID map are reachable. Force-reap every
