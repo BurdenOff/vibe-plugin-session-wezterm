@@ -13,7 +13,8 @@
 // Subprocess type not needed — we track PIDs only for restart resilience
 import { spawn as spawnChild } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { homedir, uptime } from "node:os";
 import { dirname, join as joinPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Elysia } from "elysia";
@@ -46,17 +47,25 @@ import {
 } from "./env-security.js";
 import { prepareWindowsEnvLaunch } from "./windows-env.js";
 import {
+  countMuxClients,
   listMuxServerPids,
+  muxUseCount,
   ownedMuxPid,
-  panesBesidesStartup,
   parseMuxPanes,
   releaseOwnedMuxServer,
-  stopOwnedMuxServer,
   waitForStartupPane,
   weztermCliArgs,
   type MuxOwnerRecord,
   type MuxPane,
+  type SharedMuxStore,
 } from "./mux-owner.js";
+import {
+  muxShareDir,
+  muxUsers,
+  processAlive,
+  sharedMuxStore,
+  type MuxUsers,
+} from "./mux-share.js";
 import { withMuxStartLock } from "./mux-start-lock.js";
 import { commandInput, encodeKeys } from "./keys.js";
 import {
@@ -820,6 +829,61 @@ function muxServerPids(): number[] {
   return listMuxServerPids(process.platform, runQuiet);
 }
 
+/**
+ * Command names of the processes on terminal device `ttyName`
+ * (`/dev/pts/3`), or null when ps cannot tell (BOFF-36143). Not used on
+ * Windows.
+ */
+function ttyProcesses(ttyName: string): string[] | null {
+  const out = runQuiet([
+    "ps",
+    "-t",
+    ttyName.replace(/^\/dev\//, ""),
+    "-o",
+    "comm=",
+  ]);
+  if (out === null) return null;
+  return out
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+}
+
+/** Clients attached to the mux (WezTerm windows), or null (BOFF-36143). */
+function weztermMuxClientCount(): number | null {
+  try {
+    return countMuxClients(
+      weztermCliExec(["list-clients", "--format", "json"]),
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What still uses the mux besides its own idle startup pane: session panes,
+ * the user's panes and attached clients. Null when it cannot be told, which
+ * keeps the server (BOFF-36143).
+ */
+function muxInUse(): number | null {
+  return muxUseCount({
+    panes: weztermMuxPanes(),
+    clients: weztermMuxClientCount(),
+    platform: process.platform,
+    ttyProcesses,
+    shell: process.env.SHELL,
+  });
+}
+
+/** When this machine started, in ms since the epoch. */
+function bootTimeMs(): number | undefined {
+  try {
+    return Date.now() - uptime() * 1000;
+  } catch {
+    return undefined;
+  }
+}
+
 /** End process `pid` (and, on Windows, its children); whether it is gone. */
 function endProcess(pid: number): boolean {
   if (isWindows()) {
@@ -866,6 +930,10 @@ export class WeztermSessionProvider implements SessionProvider {
   private terminalsStore: TypedStore<PersistedTerminalEntry[]> | null = null;
   /** The wezterm-mux-server this plugin started, if any (BOFF-33848). */
   private muxStore: TypedStore<MuxOwnerRecord> | null = null;
+  /** The same record, shared by every agent profile of the account (BOFF-36143). */
+  private muxShared: SharedMuxStore | null = null;
+  /** This instance's marker among the account's running profiles (BOFF-36143). */
+  private muxUsers: MuxUsers | null = null;
 
   /** In-memory map of ttyd PIDs keyed by session ID. */
   private ttydPids: Map<string, number> = new Map();
@@ -920,6 +988,11 @@ export class WeztermSessionProvider implements SessionProvider {
     // Auto-install wezterm if not available
     await this.ensureDependencies();
 
+    // Tell the account's other agent profiles that this one uses the mux,
+    // before connecting to it, so none of them stops it meanwhile
+    // (BOFF-36143).
+    this.joinMuxUsers();
+
     // Ensure mux server is running for headless operation
     await this.ensureMuxServer();
 
@@ -962,16 +1035,13 @@ export class WeztermSessionProvider implements SessionProvider {
       /* ignore */
     }
     // The agent is going away (stop, kill, or uninstall that keeps the
-    // data): stop the wezterm-mux-server this plugin started once no panes
-    // are left in it, so it does not outlive the agent. A server the user
-    // started, or one still serving panes, is left alone (BOFF-33848).
+    // data): stop the wezterm-mux-server this plugin started once nothing
+    // uses it and no other agent profile of the account runs, so it does
+    // not outlive the agents. A server the user started, one still serving
+    // panes or attached windows, or one another profile still runs with, is
+    // left alone (BOFF-33848, BOFF-36143).
     try {
-      const stopped = await releaseOwnedMuxServer({
-        store: this.muxStore,
-        livePids: muxServerPids,
-        panesLeft: () => panesBesidesStartup(weztermMuxPanes()),
-        kill: endProcess,
-      });
+      const stopped = await this.releaseMux();
       if (stopped) this.log.info(`Stopped ${stopped}`);
     } catch (err) {
       this.log.warn("shutdown: failed to stop wezterm-mux-server", {
@@ -1048,21 +1118,12 @@ export class WeztermSessionProvider implements SessionProvider {
       );
     }
 
-    // 3. Stop the wezterm-mux-server this plugin started, once no panes are
-    //    left in it. A server the user started, or one still serving their
-    //    own panes, is left alone (BOFF-33848).
+    // 3. Stop the wezterm-mux-server this plugin started, once nothing uses
+    //    it and no other agent profile of the account runs. A server the
+    //    user started, or one still serving their own panes or windows, is
+    //    left alone (BOFF-33848, BOFF-36143).
     try {
-      const record = (await this.muxStore?.get()) ?? null;
-      const panesLeft = panesBesidesStartup(weztermMuxPanes());
-      const stopped =
-        panesLeft === null
-          ? null
-          : stopOwnedMuxServer({
-              record,
-              livePids: muxServerPids(),
-              panesLeft,
-              kill: endProcess,
-            });
+      const stopped = await this.releaseMux();
       if (stopped) reaped.push(stopped);
     } catch (err) {
       this.log.warn("nuke: failed to stop wezterm-mux-server", {
@@ -2808,6 +2869,69 @@ export class WeztermSessionProvider implements SessionProvider {
     }
   }
 
+  /**
+   * Leave this instance's marker in the account's shared folder and open the
+   * shared owner record (BOFF-36143). A failure only costs the sharing: the
+   * profile's own record works as before.
+   */
+  private joinMuxUsers(): void {
+    // A second init without a shutdown in between replaces the marker.
+    this.muxUsers?.unregister();
+    this.muxUsers = null;
+    try {
+      const dir = muxShareDir();
+      this.muxShared = sharedMuxStore(dir);
+      this.muxUsers = muxUsers({
+        dir,
+        pid: process.pid,
+        instanceId: randomUUID().replace(/-/g, ""),
+        isAlive: (pid) => processAlive(pid, process.platform, runQuiet),
+      });
+      this.muxUsers.register();
+    } catch (err) {
+      this.muxUsers = null;
+      this.log.warn("Could not register with the other agent profiles", {
+        error: String(err),
+      });
+    }
+  }
+
+  /**
+   * Remove this instance's marker, then stop the wezterm-mux-server this
+   * plugin started for the account when nothing uses it and no other agent
+   * profile runs. Returns what was stopped, or null.
+   */
+  private async releaseMux(): Promise<string | null> {
+    const users = this.muxUsers;
+    users?.unregister();
+    this.muxUsers = null;
+    // Under the account's start lock: no profile starts a server and
+    // records it while this one decides about, stops and forgets the old
+    // one (BOFF-36143).
+    const { value } = await withMuxStartLock(() =>
+      this.releaseMuxUnlocked(users),
+    );
+    return value;
+  }
+
+  private async releaseMuxUnlocked(
+    users: MuxUsers | null,
+  ): Promise<string | null> {
+    return releaseOwnedMuxServer({
+      store: this.muxStore,
+      shared: this.muxShared,
+      livePids: muxServerPids,
+      otherUsers: users ? () => users.others() : undefined,
+      panesLeft: () => muxInUse(),
+      kill: endProcess,
+      bootTimeMs: bootTimeMs(),
+      onKeep: (reason) =>
+        this.log.info(
+          `Kept the wezterm-mux-server this plugin started: ${reason}`,
+        ),
+    });
+  }
+
   /** Store the PID of the wezterm-mux-server this plugin just started. */
   private async recordStartedMux(
     before: number[],
@@ -2819,9 +2943,21 @@ export class WeztermSessionProvider implements SessionProvider {
       before,
       after: muxServerPids(),
     });
-    if (pid === null || !this.muxStore) return;
+    if (pid === null) return;
+    const record: MuxOwnerRecord = { pid, startedAt: nowISO() };
+    // The account-wide record lets whichever profile stops last stop the
+    // server (BOFF-36143); the profile's own record stays for older plugin
+    // versions after a downgrade.
     try {
-      await this.muxStore.set({ pid, startedAt: nowISO() });
+      this.muxShared?.set(record);
+    } catch (err) {
+      this.log.warn("Could not share the wezterm-mux-server PID", {
+        error: String(err),
+      });
+    }
+    if (!this.muxStore) return;
+    try {
+      await this.muxStore.set(record);
     } catch (err) {
       this.log.warn("Could not record the wezterm-mux-server PID", {
         error: String(err),

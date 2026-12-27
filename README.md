@@ -64,6 +64,19 @@ A vibe's environment variables (and a session's own) are set inside the new pane
 
 When a variable could not be set, the agent answers `environmentApplied: false` with a message that says what to change (for example, pick PowerShell as the session's shell), and the VibeControls app shows it on the session. The session's metadata also carries a stable `environmentNotAppliedCode` (`UNSUPPORTED_SHELL`, `UNSUPPORTED_VALUES` or `ATTACHED_SESSION`), the shell's name and the names of the variables (never their values), so the app can show the message in the user's language. Without a configured shell, Windows sessions with variables start the shell named by `ComSpec` (normally cmd.exe).
 
+## The WezTerm server and agent stops
+
+Sessions run in one `wezterm-mux-server` per OS account, shared by every agent profile of that account. The plugin starts that server only when none answers, and stopping, restarting or updating the agent never ends a session.
+
+When an agent stops (`vibe stop`, `vibe kill`, `vibe uninstall`), the plugin also stops the server, on Linux, macOS and Windows, but only when all of these hold:
+
+- the plugin started it (a server you started yourself always keeps running);
+- no other agent profile of the same account is running, whichever profile started the server;
+- no session pane and no pane of your own is left in it, and no WezTerm window is attached to it;
+- the window the server opens by itself when it starts (cmd.exe on Windows, your login shell elsewhere) runs nothing besides its shell. On Linux and macOS a program you started there, such as an editor or a build, keeps the server running.
+
+When any of this cannot be told, the server keeps running. The profiles of one account share the record of the server the plugin started, and one marker per running agent profile, in a folder only that account can use: `vibe-wezterm-mux` in the user's temporary folder on Windows, and `~/.local/state/vibe-wezterm-mux` (or `$XDG_STATE_HOME/vibe-wezterm-mux`) elsewhere.
+
 ## Requirements
 
 - VibeControls Agent >= 2.0.0
