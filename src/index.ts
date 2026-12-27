@@ -53,9 +53,11 @@ import {
   releaseOwnedMuxServer,
   stopOwnedMuxServer,
   waitForStartupPane,
+  weztermCliArgs,
   type MuxOwnerRecord,
   type MuxPane,
 } from "./mux-owner.js";
+import { withMuxStartLock } from "./mux-start-lock.js";
 import { commandInput, encodeKeys } from "./keys.js";
 import {
   CTRL_C_METADATA_KEY,
@@ -713,14 +715,14 @@ function weztermCliExec(
   args: string[],
   extraEnv?: Record<string, string>,
 ): string {
-  return weztermExec(["cli", ...args], extraEnv);
+  return weztermExec(weztermCliArgs(args), extraEnv);
 }
 
 /**
  * Execute a `wezterm cli` subcommand silently. Returns true on success.
  */
 function weztermCliExecSilent(args: string[]): boolean {
-  return weztermExecSilent(["cli", ...args]);
+  return weztermExecSilent(weztermCliArgs(args));
 }
 
 /**
@@ -729,7 +731,12 @@ function weztermCliExecSilent(args: string[]): boolean {
  * and nothing typed shows up in a process listing. Throws on failure.
  */
 function weztermSendText(paneId: number, text: string): void {
-  const args = ["cli", "send-text", "--pane-id", String(paneId), "--no-paste"];
+  const args = weztermCliArgs([
+    "send-text",
+    "--pane-id",
+    String(paneId),
+    "--no-paste",
+  ]);
   const result = Bun.spawnSync([resolveWeztermTool("wezterm"), ...args], {
     stdin: new TextEncoder().encode(text),
     stdout: "pipe",
@@ -1251,8 +1258,7 @@ export class WeztermSessionProvider implements SessionProvider {
         // overrides give the pane the requested size (default 120x30).
         const paneIdStr = weztermExec([
           ...paneSizeConfigArgs(config.size),
-          "cli",
-          ...args,
+          ...weztermCliArgs(args),
         ]);
         envFiles.scheduleFallbackCleanup();
         paneId = parseInt(paneIdStr.trim(), 10);
@@ -2693,16 +2699,36 @@ export class WeztermSessionProvider implements SessionProvider {
   }
 
   /**
-   * If `wezterm cli list` fails, start `wezterm-mux-server --daemonize`.
+   * If `wezterm cli list` fails, start `wezterm-mux-server` (`--daemonize`
+   * outside Windows).
    */
   private async ensureMuxServer(): Promise<void> {
-    // Try to connect to an existing mux server
-    const connected = weztermCliExecSilent(["list"]);
-    if (connected) {
+    // Try to connect to an existing mux server (never starts one: see
+    // weztermCliArgs).
+    if (weztermCliExecSilent(["list"])) {
       this.log.info("Connected to existing wezterm mux server");
       return;
     }
+    // Other agent profiles of this account share the mux: one start at a
+    // time, and ask again once it is this profile's turn (BOFF-35909).
+    const { locked } = await withMuxStartLock(async () => {
+      if (weztermCliExecSilent(["list"])) {
+        this.log.info(
+          "Connected to the wezterm mux server another agent profile started",
+        );
+        return;
+      }
+      await this.startMuxServer();
+    });
+    if (!locked) {
+      this.log.warn(
+        "Another agent profile held the wezterm mux start lock for too long; went on without it",
+      );
+    }
+  }
 
+  /** Start wezterm-mux-server and record it as this plugin's own. */
+  private async startMuxServer(): Promise<void> {
     this.log.info(
       "No wezterm mux server detected — starting wezterm-mux-server",
     );
