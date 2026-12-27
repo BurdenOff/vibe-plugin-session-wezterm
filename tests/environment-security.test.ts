@@ -110,9 +110,14 @@ describe("BOFF-25788: wezterm secure environment injection", () => {
         expect(call.cmd).not.toContain("send-text");
       }
 
-      // Spawn call received OS env with secret
+      // The variables go to the pane through the self-deleting env file, not
+      // as the OS env of the `wezterm cli` client: a client that starts the
+      // mux server would hand them to every later pane (BOFF-25788).
       const spawnCall = spawnSyncCalls.find((c) => c.cmd.includes("spawn"));
-      expect(spawnCall?.env?.API_SECRET).toBe(secretVal);
+      expect(spawnCall).toBeDefined();
+      expect(spawnCall?.env?.API_SECRET).toBeUndefined();
+      expect(spawnCall?.cmd).toContain("/bin/sh");
+      expect(info.metadata).not.toHaveProperty("environmentApplied");
 
       // Metadata & persistence & logs NEVER contain secret
       expect(JSON.stringify(info)).not.toContain(secretVal);
@@ -154,5 +159,70 @@ describe("BOFF-25788: wezterm secure environment injection", () => {
         environment: { MY_VAR: `${secretVal}\0bad` },
       }),
     ).rejects.toThrow(/invalid characters/i);
+  });
+  it("attaching to a running workspace reports the variables as not applied, with a code and names only", async () => {
+    const provider = new WeztermSessionProvider();
+    const persisted: unknown[][] = [[]];
+    const internal = provider as unknown as {
+      sessionsStore: {
+        get: () => Promise<unknown[]>;
+        set: (v: unknown[]) => Promise<void>;
+      };
+      terminalsStore: {
+        get: () => Promise<unknown[]>;
+        set: (v: unknown[]) => Promise<void>;
+      };
+      ttydPids: Map<string, number>;
+    };
+    internal.sessionsStore = {
+      async get() {
+        return persisted[0]!;
+      },
+      async set(v: unknown[]) {
+        persisted[0] = v;
+      },
+    };
+    internal.terminalsStore = {
+      async get() {
+        return [];
+      },
+      async set() {},
+    };
+    Bun.spawnSync = ((cmd: string[]) => {
+      const stdout = cmd.includes("list")
+        ? JSON.stringify([
+            { window_id: 1, tab_id: 1, pane_id: 7, workspace: "vibe-attach01" },
+          ])
+        : "";
+      return {
+        exitCode: 0,
+        stdout: Buffer.from(stdout),
+        stderr: Buffer.from(""),
+      } as ReturnType<typeof Bun.spawnSync>;
+    }) as typeof Bun.spawnSync;
+    Bun.spawn = (() => {
+      throw new Error("no terminal server in this test");
+    }) as typeof Bun.spawn;
+
+    const secretVal = ["wez", "attach", "tok", "321"].join("-");
+    try {
+      const info = await provider.create({
+        name: "attach",
+        externalName: "vibe-attach01",
+        environment: { API_SECRET: secretVal, FEATURE_FLAG: "1" },
+      });
+      expect(info.metadata?.environmentApplied).toBe(false);
+      expect(info.metadata?.environmentNotAppliedCode).toBe("ATTACHED_SESSION");
+      expect(info.metadata?.environmentNotAppliedVariables).toEqual([
+        "API_SECRET",
+        "FEATURE_FLAG",
+      ]);
+      expect(String(info.metadata?.environmentNotAppliedReason)).toContain(
+        "Start a new session",
+      );
+      expect(JSON.stringify(info)).not.toContain(secretVal);
+    } finally {
+      internal.ttydPids.clear();
+    }
   });
 });

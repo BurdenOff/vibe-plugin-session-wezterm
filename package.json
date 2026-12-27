@@ -13,7 +13,7 @@
   },
   "license": "MIT",
   "scripts": {
-    "build": "bun build ./src/index.ts ./src/attach.ts --outdir ./dist --target bun --minify-syntax --minify-whitespace --external elysia && tsc -p tsconfig.build.json",
+    "build": "bun build ./src/index.ts ./src/attach.ts ./src/console-wrap.ts --outdir ./dist --target bun --minify-syntax --minify-whitespace --external elysia && tsc -p tsconfig.build.json",
     "dev": "tsc -p tsconfig.build.json --watch",
     "lint": "bun lint",
     "format": "bun fmt",

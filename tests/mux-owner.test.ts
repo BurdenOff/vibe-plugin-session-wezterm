@@ -5,28 +5,86 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  type MuxOwnerRecord,
+  type MuxPane,
+  currentWindowsAccount,
+  isServerStartupPane,
   listMuxServerPids,
+  ownedMuxPid,
+  panesBesidesStartup,
+  parseMuxPanes,
   pickStartedMuxPid,
   releaseOwnedMuxServer,
   stopOwnedMuxServer,
+  waitForStartupPane,
 } from "../src/mux-owner.js";
 
 describe("listMuxServerPids", () => {
   test("reads tasklist CSV on Windows", () => {
     const seen: string[][] = [];
-    const pids = listMuxServerPids("win32", (cmd) => {
-      seen.push(cmd);
-      return [
-        '"wezterm-mux-server.exe","4120","Console","1","21,400 K"',
-        '"WEZTERM-MUX-SERVER.EXE","4188","Console","1","9,100 K"',
-        '"wezterm-gui.exe","5000","Console","1","50,000 K"',
-        "INFO: No tasks are running which match the specified criteria.",
-        "",
-      ].join("\r\n");
-    });
+    const pids = listMuxServerPids(
+      "win32",
+      (cmd) => {
+        seen.push(cmd);
+        return [
+          '"wezterm-mux-server.exe","4120","Console","1","21,400 K"',
+          '"WEZTERM-MUX-SERVER.EXE","4188","Console","1","9,100 K"',
+          '"wezterm-gui.exe","5000","Console","1","50,000 K"',
+          "INFO: No tasks are running which match the specified criteria.",
+          "",
+        ].join("\r\n");
+      },
+      "BOX\\me",
+    );
     expect(pids).toEqual([4120, 4188]);
     expect(seen[0]?.[0]).toBe("tasklist.exe");
     expect(seen[0]).toContain("IMAGENAME eq wezterm-mux-server.exe");
+  });
+
+  test("lists only this account's servers on Windows (BOFF-35909)", () => {
+    // An elevated agent sees every account's processes; a teardown must
+    // never be able to pick another account's server.
+    const seen: string[][] = [];
+    listMuxServerPids(
+      "win32",
+      (cmd) => {
+        seen.push(cmd);
+        return "";
+      },
+      "EC2AMAZ-1\\wse1",
+    );
+    const cmd = seen[0] ?? [];
+    const filters = cmd.flatMap((arg, i) =>
+      cmd[i - 1] === "/FI" ? [arg] : [],
+    );
+    expect(filters).toEqual([
+      "IMAGENAME eq wezterm-mux-server.exe",
+      "USERNAME eq EC2AMAZ-1\\wse1",
+    ]);
+  });
+
+  test("lists nothing on Windows when the account is unknown", () => {
+    let called = false;
+    expect(
+      listMuxServerPids(
+        "win32",
+        () => {
+          called = true;
+          return '"wezterm-mux-server.exe","4120","Console","1","21,400 K"';
+        },
+        null,
+      ),
+    ).toEqual([]);
+    expect(called).toBe(false);
+  });
+
+  test("names the Windows account as DOMAIN\\user", () => {
+    expect(currentWindowsAccount({ USERNAME: "wse1", USERDOMAIN: "BOX" })).toBe(
+      "BOX\\wse1",
+    );
+    expect(currentWindowsAccount({ USERNAME: "wse1" })).toBe("wse1");
+    expect(currentWindowsAccount({ USERDOMAIN: "BOX" })).toBeNull();
+    expect(currentWindowsAccount({ USERNAME: "  " })).toBeNull();
   });
 
   test("uses pgrep with the 15-character name on Linux", () => {
@@ -51,7 +109,7 @@ describe("listMuxServerPids", () => {
 
   test("is empty when the command fails", () => {
     expect(listMuxServerPids("linux", () => null)).toEqual([]);
-    expect(listMuxServerPids("win32", () => null)).toEqual([]);
+    expect(listMuxServerPids("win32", () => null, "BOX\\me")).toEqual([]);
   });
 });
 
@@ -202,5 +260,171 @@ describe("releaseOwnedMuxServer", () => {
       }),
     ).toBeNull();
     expect(store.peek()).toEqual(record);
+  });
+});
+
+describe("the server's own startup pane never keeps it running (BOFF-35909)", () => {
+  // Seen on Windows: a fresh wezterm-mux-server opens pane 0 (cmd.exe in the
+  // "default" workspace) by itself. Counting it as a pane left behind kept
+  // the server, its OpenConsole and cmd.exe running after `vibe stop`.
+  const store = (value: MuxOwnerRecord | null) => ({
+    value,
+    async get() {
+      return this.value;
+    },
+    async delete() {
+      this.value = null;
+      return true;
+    },
+  });
+
+  const startupPane: MuxPane = { paneId: 0, workspace: "default" };
+  const session = (paneId: number, id = "a1b2c3d4"): MuxPane => ({
+    paneId,
+    workspace: `vibe-${id}`,
+  });
+
+  test("an agent stop with no sessions left stops the server and its startup pane", async () => {
+    const s = store({ pid: 4140, startedAt: "t" });
+    const killed: number[] = [];
+    expect(
+      await releaseOwnedMuxServer({
+        store: s,
+        livePids: () => [4140],
+        panesLeft: () => panesBesidesStartup([startupPane], "win32"),
+        kill: (pid) => {
+          killed.push(pid);
+          return true;
+        },
+      }),
+    ).toBe("wezterm-mux-server (PID 4140)");
+    expect(killed).toEqual([4140]);
+    expect(s.value).toBeNull();
+  });
+
+  test("sessions survive an agent stop: their panes keep the server", async () => {
+    const s = store({ pid: 4140, startedAt: "t" });
+    expect(
+      await releaseOwnedMuxServer({
+        store: s,
+        livePids: () => [4140],
+        panesLeft: () =>
+          panesBesidesStartup([startupPane, session(1), session(2)], "win32"),
+        kill: () => {
+          throw new Error("must not kill");
+        },
+      }),
+    ).toBeNull();
+    expect(s.value?.pid).toBe(4140);
+  });
+
+  test("the startup pane is told by what it is, not by when it was seen", () => {
+    // Pane 0 outside a session workspace is the server's own cmd.exe pane.
+    expect(isServerStartupPane(startupPane, "win32")).toBe(true);
+    // A session that won the race for pane 0 is still a session.
+    expect(isServerStartupPane(session(0), "win32")).toBe(false);
+    // Another profile's session opened right after the server started.
+    expect(isServerStartupPane(session(1, "ffff0000"), "win32")).toBe(false);
+    // A pane the user opened in the default workspace later.
+    expect(
+      isServerStartupPane({ paneId: 5, workspace: "default" }, "win32"),
+    ).toBe(false);
+    // Elsewhere the plugin starts the server with --daemonize and every pane
+    // counts.
+    expect(isServerStartupPane(startupPane, "linux")).toBe(false);
+    expect(isServerStartupPane(startupPane, "darwin")).toBe(false);
+  });
+
+  test("a session of another profile in the same server keeps it running", () => {
+    expect(
+      panesBesidesStartup([startupPane, session(1, "ffff0000")], "win32"),
+    ).toBe(1);
+    expect(panesBesidesStartup([session(0)], "win32")).toBe(1);
+    expect(panesBesidesStartup([], "win32")).toBe(0);
+    expect(panesBesidesStartup([startupPane], "linux")).toBe(1);
+    expect(panesBesidesStartup(null, "win32")).toBeNull();
+  });
+
+  test("reads panes and workspaces from wezterm cli list JSON", () => {
+    expect(
+      parseMuxPanes(
+        JSON.stringify([
+          { pane_id: 0, workspace: "default", title: "cmd.exe" },
+          { pane_id: 3, workspace: "vibe-a1b2c3d4" },
+          { pane_id: "7", workspace: "x" },
+          { workspace: "y" },
+          null,
+          { pane_id: 9 },
+        ]),
+      ),
+    ).toEqual([
+      { paneId: 0, workspace: "default" },
+      { paneId: 3, workspace: "vibe-a1b2c3d4" },
+      { paneId: 9, workspace: "" },
+    ]);
+    expect(parseMuxPanes("{}")).toBeNull();
+    expect(parseMuxPanes("not json")).toBeNull();
+  });
+
+  test("after starting the server, waits for its startup pane", async () => {
+    const answers: Array<MuxPane[] | null> = [null, [], [startupPane]];
+    let call = 0;
+    const sleeps: number[] = [];
+    expect(
+      await waitForStartupPane({
+        listPanes: () => answers[Math.min(call++, answers.length - 1)] ?? null,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        timeoutMs: 1000,
+        stepMs: 100,
+      }),
+    ).toBe(true);
+    expect(sleeps).toEqual([100, 100]);
+  });
+
+  test("gives up waiting for a startup pane after the timeout", async () => {
+    let rounds = 0;
+    expect(
+      await waitForStartupPane({
+        listPanes: () => {
+          rounds++;
+          return [];
+        },
+        sleep: async () => {},
+        timeoutMs: 1000,
+        stepMs: 250,
+      }),
+    ).toBe(false);
+    expect(rounds).toBe(4);
+  });
+
+  test("on Windows the spawned process is the server, even when another account starts one at the same time", () => {
+    expect(
+      ownedMuxPid({
+        platform: "win32",
+        spawnedPid: 4140,
+        before: [10],
+        after: [10, 4140, 5200],
+      }),
+    ).toBe(4140);
+    // Without a usable spawned PID the difference is used, and only when it
+    // is certain.
+    expect(
+      ownedMuxPid({
+        platform: "win32",
+        spawnedPid: undefined,
+        before: [10],
+        after: [10, 4140, 5200],
+      }),
+    ).toBeNull();
+    expect(
+      ownedMuxPid({
+        platform: "linux",
+        spawnedPid: 77,
+        before: [10],
+        after: [10, 900],
+      }),
+    ).toBe(900);
   });
 });

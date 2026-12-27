@@ -14,7 +14,7 @@
 import { spawn as spawnChild } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join as joinPath } from "node:path";
+import { dirname, join as joinPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Elysia } from "elysia";
 import type {
@@ -44,14 +44,32 @@ import {
   sanitizeSessionEnvironment,
   writeSelfUnlinkingEnvFile,
 } from "./env-security.js";
+import { prepareWindowsEnvLaunch } from "./windows-env.js";
 import {
   listMuxServerPids,
-  pickStartedMuxPid,
+  ownedMuxPid,
+  panesBesidesStartup,
+  parseMuxPanes,
   releaseOwnedMuxServer,
   stopOwnedMuxServer,
+  waitForStartupPane,
+  weztermCliArgs,
   type MuxOwnerRecord,
+  type MuxPane,
 } from "./mux-owner.js";
+import { withMuxStartLock } from "./mux-start-lock.js";
 import { commandInput, encodeKeys } from "./keys.js";
+import {
+  CTRL_C_METADATA_KEY,
+  CTRL_C_UNAVAILABLE_KEY,
+  consoleWrapperArgv,
+  containsCtrlC,
+  interruptUnsupportedReason,
+  resolveWrapperRuntime,
+  windowsComspec,
+  windowsPaneShell,
+  type WrapperRuntime,
+} from "./console-ctrl.js";
 import {
   TERMINAL_START_ATTEMPTS,
   exitedForPortInUse,
@@ -382,9 +400,19 @@ export function webTerminalMode(
 
 /** The attach bridge shipped next to this module (dist/attach.js, or src/attach.ts in development). */
 function attachScriptPath(): string | null {
+  return bundledScriptPath("attach");
+}
+
+/** The Windows Ctrl+C shell wrapper shipped next to this module (BOFF-35971). */
+function consoleWrapScriptPath(): string | null {
+  return bundledScriptPath("console-wrap");
+}
+
+/** A script shipped next to this module: `<base>.js` in dist, `<base>.ts` in development. */
+function bundledScriptPath(base: string): string | null {
   try {
     const here = dirname(fileURLToPath(import.meta.url));
-    for (const name of ["attach.js", "attach.ts"]) {
+    for (const name of [`${base}.js`, `${base}.ts`]) {
       const candidate = joinPath(here, name);
       if (existsSync(candidate)) return candidate;
     }
@@ -394,11 +422,27 @@ function attachScriptPath(): string | null {
   return null;
 }
 
-/** The Bun runtime the agent runs on, used to start the attach bridge. */
-function bunExecutable(): string {
-  const exe = process.execPath;
-  if (/^bun(\.exe)?$/i.test(basename(exe))) return exe;
-  return Bun.which("bun", { PATH: process.env.PATH }) ?? exe;
+/**
+ * The Bun that runs the plugin's helper scripts (attach bridge, pane server,
+ * Ctrl+C wrapper): the agent's own Bun, else `bun` on PATH, else the
+ * standalone `vibe` binary, which needs BUN_BE_BUN=1 (see console-ctrl.ts).
+ */
+function helperRuntime(): WrapperRuntime {
+  return resolveWrapperRuntime(process.execPath, () =>
+    Bun.which("bun", { PATH: process.env.PATH }),
+  );
+}
+
+/**
+ * Environment the attach bridge needs from whoever starts it (ttyd, or the
+ * plugin for the pane server): BUN_BE_BUN=1 when the runtime is the
+ * standalone `vibe` binary, so the binary runs the script instead of reading
+ * it as a CLI command. The bridge removes it again for its own children.
+ */
+export function attachRuntimeEnv(
+  runtime: WrapperRuntime = helperRuntime(),
+): Record<string, string> {
+  return runtime.kind === "standalone" ? { BUN_BE_BUN: "1" } : {};
 }
 
 /**
@@ -441,8 +485,9 @@ async function waitForTerminalServer(
 export function paneAttachCommand(paneId: number): string[] | null {
   const script = attachScriptPath();
   if (!script) return null;
+  const runtime = helperRuntime();
   return [
-    bunExecutable(),
+    runtime.kind === "bun" ? runtime.bun : runtime.binary,
     script,
     "--pane",
     String(paneId),
@@ -670,14 +715,14 @@ function weztermCliExec(
   args: string[],
   extraEnv?: Record<string, string>,
 ): string {
-  return weztermExec(["cli", ...args], extraEnv);
+  return weztermExec(weztermCliArgs(args), extraEnv);
 }
 
 /**
  * Execute a `wezterm cli` subcommand silently. Returns true on success.
  */
 function weztermCliExecSilent(args: string[]): boolean {
-  return weztermExecSilent(["cli", ...args]);
+  return weztermExecSilent(weztermCliArgs(args));
 }
 
 /**
@@ -686,7 +731,12 @@ function weztermCliExecSilent(args: string[]): boolean {
  * and nothing typed shows up in a process listing. Throws on failure.
  */
 function weztermSendText(paneId: number, text: string): void {
-  const args = ["cli", "send-text", "--pane-id", String(paneId), "--no-paste"];
+  const args = weztermCliArgs([
+    "send-text",
+    "--pane-id",
+    String(paneId),
+    "--no-paste",
+  ]);
   const result = Bun.spawnSync([resolveWeztermTool("wezterm"), ...args], {
     stdin: new TextEncoder().encode(text),
     stdout: "pipe",
@@ -724,23 +774,23 @@ export function paneSizeConfigArgs(size?: {
 }
 
 /**
- * List all wezterm panes as JSON. Returns parsed array of pane info objects.
+ * The mux's panes with their workspaces, or null when `wezterm cli list`
+ * failed, so that callers can tell "no panes" from "could not ask"
+ * (BOFF-33848, BOFF-35909).
  */
-/**
- * How many panes the mux serves, or null when `wezterm cli list` failed, so
- * that callers can tell "no panes" from "could not ask" (BOFF-33848).
- */
-function weztermPaneCount(): number | null {
+function weztermMuxPanes(): MuxPane[] | null {
   try {
     const raw = weztermCliExec(["list", "--format", "json"]).trim();
-    if (raw === "" || raw === "[]") return 0;
-    const panes = JSON.parse(raw) as unknown;
-    return Array.isArray(panes) ? panes.length : null;
+    if (raw === "" || raw === "[]") return [];
+    return parseMuxPanes(raw);
   } catch {
     return null;
   }
 }
 
+/**
+ * List all wezterm panes as JSON. Returns parsed array of pane info objects.
+ */
 function weztermListPanes(): WeztermPaneInfo[] {
   try {
     const raw = weztermCliExec(["list", "--format", "json"]);
@@ -915,7 +965,7 @@ export class WeztermSessionProvider implements SessionProvider {
       const stopped = await releaseOwnedMuxServer({
         store: this.muxStore,
         livePids: muxServerPids,
-        panesLeft: weztermPaneCount,
+        panesLeft: () => panesBesidesStartup(weztermMuxPanes()),
         kill: endProcess,
       });
       if (stopped) this.log.info(`Stopped ${stopped}`);
@@ -998,12 +1048,17 @@ export class WeztermSessionProvider implements SessionProvider {
     //    left in it. A server the user started, or one still serving their
     //    own panes, is left alone (BOFF-33848).
     try {
-      const stopped = stopOwnedMuxServer({
-        record: (await this.muxStore?.get()) ?? null,
-        livePids: muxServerPids(),
-        panesLeft: weztermListPanes().length,
-        kill: endProcess,
-      });
+      const record = (await this.muxStore?.get()) ?? null;
+      const panesLeft = panesBesidesStartup(weztermMuxPanes());
+      const stopped =
+        panesLeft === null
+          ? null
+          : stopOwnedMuxServer({
+              record,
+              livePids: muxServerPids(),
+              panesLeft,
+              kill: endProcess,
+            });
       if (stopped) reaped.push(stopped);
     } catch (err) {
       this.log.warn("nuke: failed to stop wezterm-mux-server", {
@@ -1054,6 +1109,19 @@ export class WeztermSessionProvider implements SessionProvider {
         const adopted = await this.adopt(target, config.name);
         if (sanitizedEnv) {
           this.sessionEnvs.set(adopted.id, sanitizedEnv);
+          // The workspace's shell is already running, so it cannot receive
+          // new variables; say so instead of reporting them as applied.
+          return {
+            ...adopted,
+            metadata: {
+              ...adopted.metadata,
+              environmentApplied: false,
+              environmentNotAppliedCode: "ATTACHED_SESSION",
+              environmentNotAppliedVariables: Object.keys(sanitizedEnv),
+              environmentNotAppliedReason:
+                "The session attached to a WezTerm workspace that was already running, so the vibe's environment variables did not reach its shell. Start a new session to get them.",
+            },
+          };
         }
         return adopted;
       }
@@ -1087,63 +1155,142 @@ export class WeztermSessionProvider implements SessionProvider {
       args.push("--cwd", config.workingDirectory);
     }
 
-    // Inject environment securely: on POSIX mux daemons, source & immediately
-    // unlink a 0600 temp env file before exec'ing the shell (zero argv leak,
-    // zero send-text echo/injection). Always pass OS env on the child process
-    // as well (and on startTerminal's ttyd process).
+    // The server may have been stopped since this agent started (another
+    // profile that started it stopped with no sessions left): start it again
+    // rather than failing the new session (BOFF-35909). This runs before any
+    // secret is written to disk, and a server that cannot start leads to the
+    // same terminal-only session as a failed spawn below.
+    let paneId: number | null = null;
+    let createError: string | undefined;
+    let muxReady = true;
+    try {
+      await this.ensureMuxServer();
+    } catch (err) {
+      muxReady = false;
+      createError = `wezterm-mux-server is not running: ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      this.log.error("Failed to create wezterm session", {
+        id,
+        error: createError,
+      });
+    }
+
+    // Inject environment securely, inside the pane: the pane's shell is
+    // started by the mux server, which never inherits the environment of this
+    // `wezterm cli` client (BOFF-25788). On POSIX the shell sources and
+    // immediately unlinks a 0600 temp env file before exec'ing the shell; on
+    // Windows cmd.exe / PowerShell read and delete a private temp file (see
+    // windows-env.ts). No value goes on argv or through send-text. The
+    // variables are NOT passed as the client's OS env: a client that
+    // auto-starts the mux server would hand them to every later pane.
+    let ctrlC: Record<string, unknown> = {};
     const envBundle =
-      sanitizedEnv && !isWindows()
+      muxReady && sanitizedEnv && !isWindows()
         ? writeSelfUnlinkingEnvFile(sanitizedEnv)
         : null;
+    const windowsEnv =
+      muxReady && sanitizedEnv && isWindows()
+        ? prepareWindowsEnvLaunch(
+            sanitizedEnv,
+            config.shell?.trim() || process.env.ComSpec || "cmd.exe",
+          )
+        : null;
+    const envFiles = {
+      scheduleFallbackCleanup: () => {
+        envBundle?.scheduleFallbackCleanup();
+        windowsEnv?.scheduleFallbackCleanup();
+      },
+      cleanup: () => {
+        envBundle?.cleanup();
+        windowsEnv?.cleanup();
+      },
+    };
     if (envBundle) {
       args.push(
         "--",
         ...buildPosixEnvWrapperArgs(envBundle.filePath, config.shell),
       );
+    } else if (isWindows()) {
+      // Windows: start the shell (with the vibe's variables, when it has any)
+      // through the Ctrl+C wrapper, so Ctrl+C stops programs running in it
+      // (BOFF-35971; see console-ctrl.ts).
+      if (windowsEnv && windowsEnv.notApplied.length > 0) {
+        this.log.warn(
+          "Some environment variables cannot be set in this shell",
+          {
+            id,
+            keys: windowsEnv.notApplied,
+          },
+        );
+      }
+      const pane = consoleWrapperArgv(
+        helperRuntime(),
+        consoleWrapScriptPath(),
+        windowsEnv?.program ?? [windowsPaneShell(config.shell, process.env)],
+        windowsComspec(process.env),
+      );
+      if (pane.wrapped) {
+        ctrlC = { [CTRL_C_METADATA_KEY]: true };
+        args.push("--", ...pane.argv);
+      } else {
+        // The old direct start keeps the pane working; interrupts then say
+        // that Ctrl+C cannot stop programs here, and why.
+        this.log.warn(
+          `Starting the session without the Ctrl+C helper because ${pane.reason}; Ctrl+C will not stop programs in it`,
+          { id },
+        );
+        ctrlC = {
+          [CTRL_C_METADATA_KEY]: false,
+          [CTRL_C_UNAVAILABLE_KEY]: pane.reason,
+        };
+        if (windowsEnv) args.push("--", ...windowsEnv.program);
+        else if (config.shell) args.push("--", config.shell);
+      }
     } else if (config.shell) {
       // If a shell is specified, use it as the program to run
       args.push("--", config.shell);
     }
 
-    let paneId: number | null = null;
-    let createError: string | undefined;
-    try {
-      // wezterm cli spawn returns the pane_id of the created pane. The size
-      // overrides give the pane the requested size (default 120x30).
-      const paneIdStr = weztermExec(
-        [...paneSizeConfigArgs(config.size), "cli", ...args],
-        sanitizedEnv,
-      );
-      envBundle?.scheduleFallbackCleanup();
-      paneId = parseInt(paneIdStr.trim(), 10);
-      if (isNaN(paneId)) {
-        throw new Error(
-          `wezterm cli spawn returned invalid pane_id: ${paneIdStr}`,
-        );
-      }
-    } catch (err) {
-      createError = err instanceof Error ? err.message : String(err);
-      this.log.error("Failed to create wezterm session", {
-        id,
-        error: createError,
-      });
-
-      // Windows WezTerm 20240203 can create the mux workspace while Bun reports
-      // a GUI-subsystem process exit as `exitCode=null` with no stderr. Confirm
-      // by probing the mux state before falling back.
-      await sleep(100);
-      const recovered = this.findPaneInWorkspace(workspaceName);
-      if (recovered) {
-        envBundle?.scheduleFallbackCleanup();
-        paneId = recovered.pane_id;
-        this.log.warn("Recovered wezterm pane after spawn reported failure", {
+    if (muxReady) {
+      try {
+        // wezterm cli spawn returns the pane_id of the created pane. The size
+        // overrides give the pane the requested size (default 120x30).
+        const paneIdStr = weztermExec([
+          ...paneSizeConfigArgs(config.size),
+          ...weztermCliArgs(args),
+        ]);
+        envFiles.scheduleFallbackCleanup();
+        paneId = parseInt(paneIdStr.trim(), 10);
+        if (isNaN(paneId)) {
+          throw new Error(
+            `wezterm cli spawn returned invalid pane_id: ${paneIdStr}`,
+          );
+        }
+      } catch (err) {
+        createError = err instanceof Error ? err.message : String(err);
+        this.log.error("Failed to create wezterm session", {
           id,
-          workspaceName,
-          paneId,
-          createError,
+          error: createError,
         });
-      } else {
-        envBundle?.cleanup();
+
+        // Windows WezTerm 20240203 can create the mux workspace while Bun reports
+        // a GUI-subsystem process exit as `exitCode=null` with no stderr. Confirm
+        // by probing the mux state before falling back.
+        await sleep(100);
+        const recovered = this.findPaneInWorkspace(workspaceName);
+        if (recovered) {
+          envFiles.scheduleFallbackCleanup();
+          paneId = recovered.pane_id;
+          this.log.warn("Recovered wezterm pane after spawn reported failure", {
+            id,
+            workspaceName,
+            paneId,
+            createError,
+          });
+        } else {
+          envFiles.cleanup();
+        }
       }
     }
 
@@ -1178,10 +1325,28 @@ export class WeztermSessionProvider implements SessionProvider {
         weztermWorkspace: workspaceName,
         shell: config.shell,
         size: config.size,
+        ...(paneId !== null ? ctrlC : {}),
         ...(paneId === null
           ? {
               terminalOnly: true,
               weztermCreateError: createError ?? "wezterm pane was not created",
+            }
+          : {}),
+        // Variables the pane's shell could not take (names only, BOFF-25788).
+        // A ttyd-backed record (no pane) gets them through ttyd's own env.
+        ...(paneId !== null && windowsEnv?.reason
+          ? {
+              environmentApplied: false,
+              environmentNotAppliedReason: windowsEnv.reason,
+              // Stable code, shell and variable names (never values) so the
+              // app can show the reason in the user's language.
+              ...(windowsEnv.code
+                ? { environmentNotAppliedCode: windowsEnv.code }
+                : {}),
+              ...(windowsEnv.shellName
+                ? { environmentNotAppliedShell: windowsEnv.shellName }
+                : {}),
+              environmentNotAppliedVariables: windowsEnv.notApplied,
             }
           : {}),
       },
@@ -1339,10 +1504,14 @@ export class WeztermSessionProvider implements SessionProvider {
     const paneId = this.requirePaneId(session);
 
     this.log.debug("Sending keys", { sessionId, length: keys.length });
+    let unsupported: string | null = null;
     try {
       // tmux key names (Enter, C-c, Up, F5, ...) become the bytes of those
       // keys; any other text is typed as it is.
-      weztermSendText(paneId, encodeKeys(keys));
+      const bytes = encodeKeys(keys);
+      weztermSendText(paneId, bytes);
+      if (containsCtrlC(bytes))
+        unsupported = this.interruptUnsupported(session);
     } catch (err) {
       this.log.error("Failed to send keys", {
         sessionId,
@@ -1352,6 +1521,7 @@ export class WeztermSessionProvider implements SessionProvider {
         cause: err,
       });
     }
+    if (unsupported) throw new Error(unsupported);
   }
 
   async sendInterrupt(sessionId: string): Promise<void> {
@@ -1371,6 +1541,20 @@ export class WeztermSessionProvider implements SessionProvider {
         { cause: err },
       );
     }
+    const unsupported = this.interruptUnsupported(session);
+    if (unsupported) throw new Error(unsupported);
+  }
+
+  /**
+   * Why Ctrl+C typed into this session cannot stop a running program, or
+   * null when it can (BOFF-35971).
+   */
+  private interruptUnsupported(session: SessionInfo): string | null {
+    return interruptUnsupportedReason(
+      session.id,
+      process.platform,
+      session.metadata,
+    );
   }
 
   async captureOutput(sessionId: string): Promise<string> {
@@ -1531,6 +1715,7 @@ export class WeztermSessionProvider implements SessionProvider {
       ttydEnv.WEZTERM_UNIX_SOCKET =
         process.env.WEZTERM_UNIX_SOCKET || "managed-by-vibecontrols";
     }
+    if (attach) Object.assign(ttydEnv, attachRuntimeEnv());
     ttydEnv.TERM_PROGRAM = "WezTerm";
     ttydEnv.VIBECONTROLS_PROVIDER = "wezterm";
 
@@ -1728,9 +1913,9 @@ export class WeztermSessionProvider implements SessionProvider {
       })();
     }
 
-    // Give the server a moment to bind the port, then confirm it survived.
-    await sleep(500);
-    if (!child.pid || child.exitCode !== null || !isProcessAlive(child.pid)) {
+    // A server that exited is reported with its plain reason, and whether its
+    // port was taken, so the caller can try another port.
+    const exitedResult = async () => {
       // Let the stderr of a process that already exited arrive in full.
       await Promise.race([stderrDone, sleep(200)]);
       const exitCode = child.exitCode;
@@ -1741,14 +1926,24 @@ export class WeztermSessionProvider implements SessionProvider {
         stderr: terminalStartReason(stderrText),
       });
       return {
-        ok: false,
+        ok: false as const,
         portInUse: exitedForPortInUse(exitCode, stderrText),
         exitCode,
         reason: terminalStartReason(stderrText),
         serverName,
       };
-    }
+    };
+    const hasExited = () =>
+      !child.pid || child.exitCode !== null || !isProcessAlive(child.pid);
+
+    // Give the server a moment to bind the port, then confirm it survived.
+    await sleep(500);
+    if (hasExited()) return exitedResult();
     if (paneServer && !(await waitForTerminalServer(port))) {
+      // A server that is slow to bind (a loaded machine) can still find the
+      // port taken and exit after the first check: that is a failed start
+      // too, never a dead PID handed back as a running terminal.
+      if (hasExited()) return exitedResult();
       this.log.warn("terminal server is slow to answer; continuing", {
         sessionId: opts.sessionId,
         port,
@@ -2218,9 +2413,17 @@ export class WeztermSessionProvider implements SessionProvider {
 
     this.log.debug("Getting scrollback", { sessionId, lines });
     try {
-      // WezTerm get-text captures the full scrollback by default;
-      // we trim to the requested number of lines from the end
-      const output = weztermCliExec(["get-text", "--pane-id", String(paneId)]);
+      // get-text returns only the visible screen unless --start-line goes
+      // back into the scrollback (negative numbers are scrollback rows), so
+      // ask for `lines` rows above the screen and trim to the last `lines`
+      // (BOFF-25784). The `=` form keeps the negative number from being read
+      // as a flag.
+      const output = weztermCliExec([
+        "get-text",
+        "--pane-id",
+        String(paneId),
+        `--start-line=-${Math.max(1, Math.floor(lines))}`,
+      ]);
       const allLines = output.split("\n");
       const sliced = allLines.slice(-lines);
       return sliced.join("\n");
@@ -2496,16 +2699,36 @@ export class WeztermSessionProvider implements SessionProvider {
   }
 
   /**
-   * If `wezterm cli list` fails, start `wezterm-mux-server --daemonize`.
+   * If `wezterm cli list` fails, start `wezterm-mux-server` (`--daemonize`
+   * outside Windows).
    */
   private async ensureMuxServer(): Promise<void> {
-    // Try to connect to an existing mux server
-    const connected = weztermCliExecSilent(["list"]);
-    if (connected) {
+    // Try to connect to an existing mux server (never starts one: see
+    // weztermCliArgs).
+    if (weztermCliExecSilent(["list"])) {
       this.log.info("Connected to existing wezterm mux server");
       return;
     }
+    // Other agent profiles of this account share the mux: one start at a
+    // time, and ask again once it is this profile's turn (BOFF-35909).
+    const { locked } = await withMuxStartLock(async () => {
+      if (weztermCliExecSilent(["list"])) {
+        this.log.info(
+          "Connected to the wezterm mux server another agent profile started",
+        );
+        return;
+      }
+      await this.startMuxServer();
+    });
+    if (!locked) {
+      this.log.warn(
+        "Another agent profile held the wezterm mux start lock for too long; went on without it",
+      );
+    }
+  }
 
+  /** Start wezterm-mux-server and record it as this plugin's own. */
+  private async startMuxServer(): Promise<void> {
     this.log.info(
       "No wezterm mux server detected — starting wezterm-mux-server",
     );
@@ -2518,6 +2741,7 @@ export class WeztermSessionProvider implements SessionProvider {
       const muxPidsBefore = muxServerPids();
 
       const muxServer = resolveWeztermTool("wezterm-mux-server");
+      let spawnedPid: number | undefined;
       if (isWindows()) {
         const child = spawnChild(muxServer, [], {
           detached: true,
@@ -2530,6 +2754,7 @@ export class WeztermSessionProvider implements SessionProvider {
           });
         });
         child.unref();
+        spawnedPid = child.pid;
       } else {
         const result = Bun.spawnSync([muxServer, "--daemonize"], {
           stdout: "pipe",
@@ -2553,7 +2778,21 @@ export class WeztermSessionProvider implements SessionProvider {
 
       if (ready) {
         this.log.info("wezterm-mux-server started successfully");
-        await this.recordStartedMux(muxPidsBefore);
+        // On Windows the server opens its own cmd.exe pane only after it
+        // answers the CLI. Let it do that first, so that pane is pane 0 and
+        // a teardown can tell it from a session (BOFF-35909).
+        if (isWindows()) {
+          const seen = await waitForStartupPane({
+            listPanes: weztermMuxPanes,
+            sleep,
+          });
+          if (!seen) {
+            this.log.warn(
+              "wezterm-mux-server opened no startup pane; continuing",
+            );
+          }
+        }
+        await this.recordStartedMux(muxPidsBefore, spawnedPid);
       } else {
         throw new Error("wezterm-mux-server started but not responding to CLI");
       }
@@ -2566,8 +2805,16 @@ export class WeztermSessionProvider implements SessionProvider {
   }
 
   /** Store the PID of the wezterm-mux-server this plugin just started. */
-  private async recordStartedMux(before: number[]): Promise<void> {
-    const pid = pickStartedMuxPid(before, muxServerPids());
+  private async recordStartedMux(
+    before: number[],
+    spawnedPid: number | undefined,
+  ): Promise<void> {
+    const pid = ownedMuxPid({
+      platform: process.platform,
+      spawnedPid,
+      before,
+      after: muxServerPids(),
+    });
     if (pid === null || !this.muxStore) return;
     try {
       await this.muxStore.set({ pid, startedAt: nowISO() });

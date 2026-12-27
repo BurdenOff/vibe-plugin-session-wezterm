@@ -239,6 +239,9 @@ export function describeServeFailure(
 }
 
 if (import.meta.main) {
+  // Set only so the standalone `vibe` binary runs this script; the wezterm
+  // processes started from here must not inherit it.
+  delete process.env.BUN_BE_BUN;
   let options: AttachOptions;
   try {
     options = parseAttachArgs(process.argv.slice(2));
