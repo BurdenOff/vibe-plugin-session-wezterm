@@ -319,20 +319,17 @@ describe("the server's own startup pane never keeps it running (BOFF-35909)", ()
   });
 
   test("the startup pane is told by what it is, not by when it was seen", () => {
-    // Pane 0 outside a session workspace is the server's own cmd.exe pane.
-    expect(isServerStartupPane(startupPane, "win32")).toBe(true);
+    // Pane 0 outside a session workspace is the server's own startup pane,
+    // on every platform (BOFF-36143: --daemonize opens one too).
+    expect(isServerStartupPane(startupPane)).toBe(true);
     // A session that won the race for pane 0 is still a session.
-    expect(isServerStartupPane(session(0), "win32")).toBe(false);
+    expect(isServerStartupPane(session(0))).toBe(false);
     // Another profile's session opened right after the server started.
-    expect(isServerStartupPane(session(1, "ffff0000"), "win32")).toBe(false);
+    expect(isServerStartupPane(session(1, "ffff0000"))).toBe(false);
     // A pane the user opened in the default workspace later.
-    expect(
-      isServerStartupPane({ paneId: 5, workspace: "default" }, "win32"),
-    ).toBe(false);
-    // Elsewhere the plugin starts the server with --daemonize and every pane
-    // counts.
-    expect(isServerStartupPane(startupPane, "linux")).toBe(false);
-    expect(isServerStartupPane(startupPane, "darwin")).toBe(false);
+    expect(isServerStartupPane({ paneId: 5, workspace: "default" })).toBe(
+      false,
+    );
   });
 
   test("a session of another profile in the same server keeps it running", () => {
@@ -341,7 +338,6 @@ describe("the server's own startup pane never keeps it running (BOFF-35909)", ()
     ).toBe(1);
     expect(panesBesidesStartup([session(0)], "win32")).toBe(1);
     expect(panesBesidesStartup([], "win32")).toBe(0);
-    expect(panesBesidesStartup([startupPane], "linux")).toBe(1);
     expect(panesBesidesStartup(null, "win32")).toBeNull();
   });
 
@@ -358,9 +354,22 @@ describe("the server's own startup pane never keeps it running (BOFF-35909)", ()
         ]),
       ),
     ).toEqual([
-      { paneId: 0, workspace: "default" },
-      { paneId: 3, workspace: "vibe-a1b2c3d4" },
-      { paneId: 9, workspace: "" },
+      { paneId: 0, workspace: "default", ttyName: null },
+      { paneId: 3, workspace: "vibe-a1b2c3d4", ttyName: null },
+      { paneId: 9, workspace: "", ttyName: null },
+    ]);
+    // Linux and macOS name the pane's terminal device (seen on wezterm
+    // 20240203 on Ubuntu 24.04).
+    expect(
+      parseMuxPanes(
+        JSON.stringify([
+          { pane_id: 0, workspace: "default", tty_name: "/dev/pts/0" },
+          { pane_id: 1, workspace: "vibe-a1b2c3d4", tty_name: "" },
+        ]),
+      ),
+    ).toEqual([
+      { paneId: 0, workspace: "default", ttyName: "/dev/pts/0" },
+      { paneId: 1, workspace: "vibe-a1b2c3d4", ttyName: null },
     ]);
     expect(parseMuxPanes("{}")).toBeNull();
     expect(parseMuxPanes("not json")).toBeNull();
