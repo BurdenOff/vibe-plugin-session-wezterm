@@ -931,8 +931,10 @@ export class WeztermSessionProvider implements SessionProvider {
 
   /**
    * Stop hook of the plugin, for every reason the agent gives (BOFF-35909):
-   * `stop` (`vibe stop`), `shutdown` (`vibe kill`, uninstall), `reload`
-   * (plugin reload or update, `vibe restart`, `vibe update`) or none.
+   * `reload` (plugin reload or update, `vibe restart`, `vibe update`, and
+   * `vibe stop`, which the agent hands as `reload` to plugins that do not
+   * declare `stopReasons: ["stop"]`), `shutdown` (`vibe kill`, uninstall),
+   * `stop` (`vibe stop`, for plugins that declare it) or none.
    *
    * Every reason takes the same path, and none of them ends a session:
    * it stops the ttyd terminal servers this provider started, and the

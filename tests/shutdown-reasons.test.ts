@@ -1,8 +1,11 @@
 /**
  * BOFF-35909: the plugin's stop hook for every reason the agent gives.
  * `vibe stop` now reaches the plugin on Windows as well (the agent asks the
- * daemon to stop instead of ending it), with the new reason `stop`. Each
- * reason ends only what this provider started: its ttyd servers, and its own
+ * daemon to stop instead of ending it). The agent hands this plugin
+ * `reload` for `vibe stop`, because the plugin does not declare
+ * `stopReasons: ["stop"]`; a plugin that declares it gets `stop`. This
+ * plugin takes the same path for every reason, so each reason is tested.
+ * Each reason ends only what this provider started: its ttyd servers, and its own
  * mux server when no session's pane is left (that rule is tested in
  * mux-owner.test.ts). No reason ends a session.
  */
