@@ -95,6 +95,16 @@ export function powerShellEnvScript(envFilePath: string): string {
   ].join("\n");
 }
 
+/**
+ * Why a session's variables were not set, as a stable code the app translates
+ * (BOFF-25788). The English `reason` stays as the fallback for older apps.
+ * - `UNSUPPORTED_SHELL`: the shell is neither cmd.exe nor PowerShell.
+ * - `UNSUPPORTED_VALUES`: cmd.exe cannot hold some values.
+ * - `ATTACHED_SESSION`: the session attached to a running workspace.
+ */
+export type EnvironmentNotAppliedCode =
+  "UNSUPPORTED_SHELL" | "UNSUPPORTED_VALUES" | "ATTACHED_SESSION";
+
 export interface WindowsEnvLaunch {
   /** Program and arguments for `wezterm cli spawn -- …`. */
   program: string[];
@@ -102,6 +112,10 @@ export interface WindowsEnvLaunch {
   notApplied: string[];
   /** Value-free explanation with the next step, when something was not applied. */
   reason?: string;
+  /** Machine-readable form of `reason`, set together with it. */
+  code?: EnvironmentNotAppliedCode;
+  /** Executable name of the shell (for example `nu`), set together with `reason`. */
+  shellName?: string;
   /** Delete the env file now (spawn failed). */
   cleanup: () => void;
   /** Delete the env file later if the shell never read it. */
@@ -147,6 +161,10 @@ export function prepareWindowsEnvLaunch(
     return {
       program: [shell],
       notApplied: keys,
+      code: "UNSUPPORTED_SHELL",
+      ...(windowsShellName(shell)
+        ? { shellName: windowsShellName(shell) }
+        : {}),
       reason:
         `The vibe's environment variables were not set: VibeControls can pass them to cmd.exe and PowerShell on Windows, not to ${name}. ` +
         "Choose cmd.exe or PowerShell as the session's shell, or set the variables in that shell's own profile.",
@@ -195,6 +213,8 @@ export function prepareWindowsEnvLaunch(
       notApplied,
       ...(notApplied.length > 0
         ? {
+            code: "UNSUPPORTED_VALUES" as const,
+            shellName: "cmd.exe",
             reason:
               `cmd.exe cannot hold the values of ${notApplied.join(", ")} (line breaks, non-ASCII characters or more than 8000 characters), so they were not set. ` +
               "Use PowerShell as the session's shell for these values, or shorten them.",

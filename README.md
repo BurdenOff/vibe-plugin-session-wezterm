@@ -61,7 +61,7 @@ A vibe's environment variables (and a session's own) are set inside the new pane
 - **Windows, PowerShell** (`powershell.exe`, `pwsh.exe`): a short `-EncodedCommand` reads a private temporary JSON file, sets every variable and deletes the file. Any value works.
 - Other Windows shells, and sessions that attach to a WezTerm workspace that is already running, cannot receive the variables.
 
-When a variable could not be set, the agent answers `environmentApplied: false` with a message that says what to change (for example, pick PowerShell as the session's shell), and the VibeControls app shows it on the session. Without a configured shell, Windows sessions with variables start the shell named by `ComSpec` (normally cmd.exe).
+When a variable could not be set, the agent answers `environmentApplied: false` with a message that says what to change (for example, pick PowerShell as the session's shell), and the VibeControls app shows it on the session. The session's metadata also carries a stable `environmentNotAppliedCode` (`UNSUPPORTED_SHELL`, `UNSUPPORTED_VALUES` or `ATTACHED_SESSION`), the shell's name and the names of the variables (never their values), so the app can show the message in the user's language. Without a configured shell, Windows sessions with variables start the shell named by `ComSpec` (normally cmd.exe).
 
 ## Requirements
 
