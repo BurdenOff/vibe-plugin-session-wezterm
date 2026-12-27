@@ -16,7 +16,9 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  commandBaseName,
   countMuxClients,
+  isShellCommand,
   isIdleStartupPane,
   muxUseCount,
   pickOwnerRecord,
@@ -38,8 +40,8 @@ const session = (paneId: number): MuxPane => ({
   workspace: "vibe-a1b2c3d4",
   ttyName: `/dev/pts/${paneId}`,
 });
-const shellOnly = () => 1;
-const shellAndProgram = () => 2;
+const shellOnly = () => ["bash"];
+const shellAndProgram = () => ["bash", "sleep"];
 
 describe("the startup pane outside Windows (case 1)", () => {
   test("an idle startup shell does not keep the server", () => {
@@ -56,7 +58,7 @@ describe("the startup pane outside Windows (case 1)", () => {
         panes: [linuxStartup],
         clients: 0,
         platform: "linux",
-        ttyProcessCount: shellOnly,
+        ttyProcesses: shellOnly,
       }),
     ).toBe(0);
   });
@@ -72,16 +74,49 @@ describe("the startup pane outside Windows (case 1)", () => {
         panes: [linuxStartup],
         clients: 0,
         platform: "linux",
-        ttyProcessCount: shellAndProgram,
+        ttyProcesses: shellAndProgram,
       }),
     ).toBe(1);
+  });
+
+  test("a program that replaced the shell with exec keeps the server", () => {
+    // `exec sleep 30` leaves one process on the device, but not a shell.
+    expect(isIdleStartupPane(linuxStartup, "linux", () => ["sleep"])).toBe(
+      false,
+    );
+    expect(isIdleStartupPane(linuxStartup, "linux", () => ["vim"])).toBe(false);
+    // No process at all is not a known idle shell either.
+    expect(isIdleStartupPane(linuxStartup, "linux", () => [])).toBe(false);
+  });
+
+  test("login shells, full paths and the account's own shell are shells", () => {
+    expect(commandBaseName("-bash")).toBe("bash");
+    expect(commandBaseName("/bin/zsh")).toBe("zsh");
+    expect(commandBaseName("-/usr/local/bin/fish")).toBe("fish");
+    expect(isShellCommand("-zsh")).toBe(true);
+    expect(isShellCommand("/opt/homebrew/bin/xonsh")).toBe(false);
+    expect(isShellCommand("xonsh", "/opt/homebrew/bin/xonsh")).toBe(true);
+    expect(isShellCommand("sleep", "")).toBe(false);
+    expect(isShellCommand("", "/bin/bash")).toBe(false);
+    expect(isIdleStartupPane(linuxStartup, "darwin", () => ["-zsh"])).toBe(
+      true,
+    );
+    expect(
+      muxUseCount({
+        panes: [linuxStartup],
+        clients: 0,
+        platform: "linux",
+        ttyProcesses: () => ["xonsh"],
+        shell: "/usr/bin/xonsh",
+      }),
+    ).toBe(0);
   });
 
   test("in doubt the startup pane counts as used", () => {
     const seen: string[] = [];
     const record = (tty: string) => {
       seen.push(tty);
-      return 1;
+      return ["bash"];
     };
     // ps failed.
     expect(isIdleStartupPane(linuxStartup, "linux", () => null)).toBe(false);
@@ -110,7 +145,7 @@ describe("the startup pane outside Windows (case 1)", () => {
         panes: [linuxStartup, session(1), session(2)],
         clients: 0,
         platform: "linux",
-        ttyProcessCount: shellOnly,
+        ttyProcesses: shellOnly,
       }),
     ).toBe(2);
     expect(isIdleStartupPane(session(0), "linux", shellOnly)).toBe(false);
@@ -143,7 +178,7 @@ describe("attached WezTerm windows keep the server", () => {
           panes: [platform === "win32" ? winStartup : linuxStartup],
           clients: 1,
           platform,
-          ttyProcessCount: shellOnly,
+          ttyProcesses: shellOnly,
         }),
       ).toBe(1);
     }
@@ -158,7 +193,7 @@ describe("attached WezTerm windows keep the server", () => {
         panes: [linuxStartup],
         clients: null,
         platform: "linux",
-        ttyProcessCount: shellOnly,
+        ttyProcesses: shellOnly,
       }),
     ).toBeNull();
   });
@@ -422,6 +457,36 @@ describe("two agent profiles of one account (case 2)", () => {
       startedAt: "2026-12-27T10:00:00.000Z",
       releasedAt: "T",
     });
+  });
+
+  test("a newer record another profile wrote right after the stop is kept", async () => {
+    // Between the kill and the release mark another profile started a new
+    // server and wrote its record: the mark must not overwrite it.
+    let shared: SharedMuxRecord | null = {
+      pid: 4140,
+      startedAt: "2026-12-27T10:00:00.000Z",
+    };
+    const fresh = { pid: 5150, startedAt: "2026-12-27T12:00:01.000Z" };
+    expect(
+      await releaseOwnedMuxServer({
+        store: null,
+        shared: {
+          get: () => shared,
+          set: (r) => {
+            shared = r;
+          },
+        },
+        livePids: () => [4140],
+        otherUsers: () => 0,
+        panesLeft: () => 0,
+        kill: () => {
+          shared = fresh;
+          return true;
+        },
+        now: () => "T",
+      }),
+    ).toBe("wezterm-mux-server (PID 4140)");
+    expect(shared).toEqual(fresh);
   });
 
   test("a server that would not stop keeps both records", async () => {

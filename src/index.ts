@@ -830,19 +830,23 @@ function muxServerPids(): number[] {
 }
 
 /**
- * Processes on terminal device `ttyName` (`/dev/pts/3`), or null when ps
- * cannot tell (BOFF-36143). Not used on Windows.
+ * Command names of the processes on terminal device `ttyName`
+ * (`/dev/pts/3`), or null when ps cannot tell (BOFF-36143). Not used on
+ * Windows.
  */
-function ttyProcessCount(ttyName: string): number | null {
+function ttyProcesses(ttyName: string): string[] | null {
   const out = runQuiet([
     "ps",
     "-t",
     ttyName.replace(/^\/dev\//, ""),
     "-o",
-    "pid=",
+    "comm=",
   ]);
   if (out === null) return null;
-  return out.split(/\r?\n/).filter((line) => line.trim() !== "").length;
+  return out
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
 }
 
 /** Clients attached to the mux (WezTerm windows), or null (BOFF-36143). */
@@ -866,7 +870,8 @@ function muxInUse(): number | null {
     panes: weztermMuxPanes(),
     clients: weztermMuxClientCount(),
     platform: process.platform,
-    ttyProcessCount,
+    ttyProcesses,
+    shell: process.env.SHELL,
   });
 }
 
@@ -2900,6 +2905,18 @@ export class WeztermSessionProvider implements SessionProvider {
     const users = this.muxUsers;
     users?.unregister();
     this.muxUsers = null;
+    // Under the account's start lock: no profile starts a server and
+    // records it while this one decides about, stops and forgets the old
+    // one (BOFF-36143).
+    const { value } = await withMuxStartLock(() =>
+      this.releaseMuxUnlocked(users),
+    );
+    return value;
+  }
+
+  private async releaseMuxUnlocked(
+    users: MuxUsers | null,
+  ): Promise<string | null> {
     return releaseOwnedMuxServer({
       store: this.muxStore,
       shared: this.muxShared,

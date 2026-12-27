@@ -27,11 +27,49 @@ export interface MuxPane {
 }
 
 /**
- * The number of processes that run on the terminal device `ttyName`, or
- * null when that cannot be told. Used outside Windows to see whether the
- * server's startup pane runs anything besides its own shell.
+ * The command names (`ps -o comm=`) of the processes that run on the
+ * terminal device `ttyName`, or null when that cannot be told. Used outside
+ * Windows to see whether the server's startup pane runs anything besides
+ * its own shell.
  */
-export type TtyProcessCount = (ttyName: string) => number | null;
+export type TtyProcesses = (ttyName: string) => string[] | null;
+
+/**
+ * Interactive shells the startup pane may run. A login shell shows as
+ * `-bash`; macOS ps may print a full path. The account's own `$SHELL` is
+ * added by the caller.
+ */
+const KNOWN_SHELLS = new Set([
+  "bash",
+  "zsh",
+  "fish",
+  "sh",
+  "dash",
+  "ksh",
+  "mksh",
+  "tcsh",
+  "csh",
+  "nu",
+  "elvish",
+]);
+
+/** The bare program name of a `ps -o comm=` entry. */
+export function commandBaseName(comm: string): string {
+  const trimmed = comm.trim().replace(/^-/, "");
+  return trimmed.slice(trimmed.lastIndexOf("/") + 1);
+}
+
+/** Whether `comm` names an interactive shell (`extraShell`: `$SHELL`). */
+export function isShellCommand(comm: string, extraShell?: string): boolean {
+  const name = commandBaseName(comm);
+  if (name === "") return false;
+  if (KNOWN_SHELLS.has(name)) return true;
+  return (
+    extraShell !== undefined &&
+    extraShell !== "" &&
+    name === commandBaseName(extraShell)
+  );
+}
 
 /** Runs a command and returns its stdout, or null when it failed. */
 export type RunCommand = (cmd: string[]) => string | null;
@@ -205,22 +243,29 @@ const TTY_NAME = /^\/dev\/[A-Za-z0-9][A-Za-z0-9/._-]*$/;
  * - Windows: the startup cmd.exe pane never keeps the server (BOFF-35909;
  *   people reach that server only through an attached client, which
  *   {@link muxUseCount} counts).
- * - Elsewhere (BOFF-36143): only while nothing but its own shell runs on the
- *   pane's terminal device. A program someone started there (an editor, a
- *   build, a `sleep`) keeps the server. When the device or its processes
- *   cannot be told, the pane counts as used: in doubt the server stays.
+ * - Elsewhere (BOFF-36143): only while exactly one process runs on the
+ *   pane's terminal device and that process is a shell. A program someone
+ *   started there (an editor, a build, a `sleep`), also one that replaced
+ *   the shell with `exec`, keeps the server. When the device or its
+ *   processes cannot be told, the pane counts as used: in doubt the server
+ *   stays.
  */
 export function isIdleStartupPane(
   pane: MuxPane,
   platform: NodeJS.Platform = process.platform,
-  ttyProcessCount?: TtyProcessCount,
+  ttyProcesses?: TtyProcesses,
+  extraShell?: string,
 ): boolean {
   if (!isServerStartupPane(pane)) return false;
   if (platform === "win32") return true;
   const tty = pane.ttyName;
-  if (!tty || !TTY_NAME.test(tty) || !ttyProcessCount) return false;
-  const count = ttyProcessCount(tty);
-  return count !== null && count <= 1;
+  if (!tty || !TTY_NAME.test(tty) || !ttyProcesses) return false;
+  const processes = ttyProcesses(tty);
+  return (
+    processes !== null &&
+    processes.length === 1 &&
+    isShellCommand(processes[0] ?? "", extraShell)
+  );
 }
 
 /**
@@ -231,11 +276,12 @@ export function isIdleStartupPane(
 export function panesBesidesStartup(
   panes: readonly MuxPane[] | null,
   platform: NodeJS.Platform = process.platform,
-  ttyProcessCount?: TtyProcessCount,
+  ttyProcesses?: TtyProcesses,
+  extraShell?: string,
 ): number | null {
   if (panes === null) return null;
   return panes.filter(
-    (pane) => !isIdleStartupPane(pane, platform, ttyProcessCount),
+    (pane) => !isIdleStartupPane(pane, platform, ttyProcesses, extraShell),
   ).length;
 }
 
@@ -269,12 +315,15 @@ export function muxUseCount(opts: {
   panes: readonly MuxPane[] | null;
   clients: number | null;
   platform?: NodeJS.Platform;
-  ttyProcessCount?: TtyProcessCount;
+  ttyProcesses?: TtyProcesses;
+  /** The account's `$SHELL`, accepted as a shell besides the known ones. */
+  shell?: string;
 }): number | null {
   const panes = panesBesidesStartup(
     opts.panes,
     opts.platform ?? process.platform,
-    opts.ttyProcessCount,
+    opts.ttyProcesses,
+    opts.shell,
   );
   if (panes === null || opts.clients === null) return null;
   return panes + opts.clients;
@@ -450,11 +499,20 @@ export async function releaseOwnedMuxServer(
     bootTimeMs: deps.bootTimeMs,
   });
   const now = deps.now ?? (() => new Date().toISOString());
+  // Mark the shared record of server `pid` as released. The file is read
+  // again first: another profile may have started a new server and written
+  // its record meanwhile, and that record must never be overwritten.
+  const markReleased = (pid: number): void => {
+    const current = deps.shared?.get() ?? null;
+    if (current && current.pid === pid && !current.releasedAt) {
+      deps.shared?.set({ ...current, releasedAt: now() });
+    }
+  };
   // Forget what no longer names a running server of ours.
-  if (stored && stored.pid !== record?.pid) await deps.store?.delete();
   if (shared && !shared.releasedAt && shared.pid !== record?.pid) {
-    deps.shared?.set({ ...shared, releasedAt: now() });
+    markReleased(shared.pid);
   }
+  if (stored && stored.pid !== record?.pid) await deps.store?.delete();
   if (!record) return null;
 
   const others = deps.otherUsers ? deps.otherUsers() : 0;
@@ -483,10 +541,10 @@ export async function releaseOwnedMuxServer(
     }
     return null;
   }
+  // Shared record first, before anything that waits, so a profile that
+  // starts a new server right after the kill keeps its new record.
+  markReleased(record.pid);
   await deps.store?.delete();
-  if (shared && shared.pid === record.pid) {
-    deps.shared?.set({ ...shared, releasedAt: now() });
-  }
   return stopped;
 }
 
