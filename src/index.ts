@@ -93,6 +93,7 @@ import {
   resolveTtydWindows,
   weztermPortableDir,
 } from "./windows-tools.js";
+import { createSingleFlight } from "./single-flight.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1727,7 +1728,20 @@ export class WeztermSessionProvider implements SessionProvider {
     return this.getRunningTerminalInfo(sessionId);
   }
 
+  // Concurrent starts of one session's terminal share one start, so a
+  // second ttyd is never spawned for the same session (BOFF-34024).
+  private readonly terminalStart = createSingleFlight<TerminalInfo>();
+
   async startTerminal(sessionId: string, port?: number): Promise<TerminalInfo> {
+    return this.terminalStart(sessionId, () =>
+      this.startTerminalNow(sessionId, port),
+    );
+  }
+
+  private async startTerminalNow(
+    sessionId: string,
+    port?: number,
+  ): Promise<TerminalInfo> {
     const session = await this.requireSession(sessionId);
     const paneId = this.getPaneId(session);
 
