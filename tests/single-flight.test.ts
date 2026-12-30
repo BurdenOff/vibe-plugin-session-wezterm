@@ -60,6 +60,53 @@ describe("createSingleFlight", () => {
     expect(await flight("s1", async () => ++starts)).toBe(3);
   });
 
+  it("turns a start that throws synchronously into a rejection", async () => {
+    const flight = createSingleFlight<number>();
+    const run = flight("s1", () => {
+      throw new Error("spawn failed");
+    });
+    await expect(run).rejects.toThrow("spawn failed");
+    expect(await flight("s1", async () => 1)).toBe(1);
+  });
+
+  it("settled waits for the running start of a key, whatever its outcome", async () => {
+    const flight = createSingleFlight<number>();
+    const gate = deferred<number>();
+    const run = flight("s1", () => gate.promise);
+    run.catch(() => {});
+    let done = false;
+    const waiting = flight.settled("s1").then(() => {
+      done = true;
+    });
+    await Promise.resolve();
+    expect(done).toBe(false);
+    gate.reject(new Error("ttyd exited"));
+    await waiting;
+    expect(done).toBe(true);
+    // Nothing running: settles at once, for one key and for all.
+    await flight.settled("s1");
+    await flight.settled();
+  });
+
+  it("settled without a key waits for every running start", async () => {
+    const flight = createSingleFlight<string>();
+    const a = deferred<string>();
+    const b = deferred<string>();
+    void flight("s1", () => a.promise);
+    void flight("s2", () => b.promise);
+    let done = false;
+    const waiting = flight.settled().then(() => {
+      done = true;
+    });
+    a.resolve("one");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(done).toBe(false);
+    b.resolve("two");
+    await waiting;
+    expect(done).toBe(true);
+  });
+
   it("gives every concurrent caller the same failure", async () => {
     const flight = createSingleFlight<number>();
     const gate = deferred<number>();
