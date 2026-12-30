@@ -93,6 +93,7 @@ import {
   resolveTtydWindows,
   weztermPortableDir,
 } from "./windows-tools.js";
+import { createSingleFlight, type SingleFlight } from "./single-flight.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1727,7 +1728,21 @@ export class WeztermSessionProvider implements SessionProvider {
     return this.getRunningTerminalInfo(sessionId);
   }
 
+  // Concurrent starts of one session's terminal share one start, so a
+  // second ttyd is never spawned for the same session (BOFF-34024).
+  private readonly terminalStart: SingleFlight<TerminalInfo> =
+    createSingleFlight<TerminalInfo>();
+
   async startTerminal(sessionId: string, port?: number): Promise<TerminalInfo> {
+    return this.terminalStart(sessionId, () =>
+      this.startTerminalNow(sessionId, port),
+    );
+  }
+
+  private async startTerminalNow(
+    sessionId: string,
+    port?: number,
+  ): Promise<TerminalInfo> {
     const session = await this.requireSession(sessionId);
     const paneId = this.getPaneId(session);
 
@@ -2018,6 +2033,9 @@ export class WeztermSessionProvider implements SessionProvider {
   }
 
   async stopTerminal(sessionId: string): Promise<void> {
+    // A start still running would record its ttyd after this stop looked:
+    // wait for it, so the stop ends that ttyd too (BOFF-34024).
+    await this.terminalStart.settled(sessionId);
     const pid = this.ttydPids.get(sessionId);
     if (!pid) {
       this.log.debug("No ttyd process found for session", { sessionId });
